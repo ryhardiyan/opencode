@@ -208,49 +208,61 @@ jobs:
 
       - name: Build per-ABI APKs (split ABI)
         # Rilis GitHub membawa 4 aset: APK 32-bit, APK 64-bit, dan dua arsip
-        # kode sumber. Bangun split ABI di sini agar job release tidak perlu
-        # mengompilasi ulang.
+        # kode sumber. Split diaktifkan di android/app/build.gradle
+        # (splits.abi.enable = true); Gradle sendiri menghasilkan APK per ABI,
+        # tanpa properti baris perintah yang belum terbukti.
         working-directory: android
-        run: ./gradlew assembleRelease -Pandroid.enableAbiSplits=true --no-daemon
+        run: ./gradlew assembleRelease --no-daemon
 
-      - name: Rename per-ABI APKs
+      - name: Locate and rename per-ABI APKs
         run: |
           set -euo pipefail
           OUT=android/app/build/outputs/apk/release
-          cp "$OUT/app-armeabi-v7a-release.apk" opencode-mod-armeabi-v7a.apk
-          cp "$OUT/app-arm64-v8a-release.apk" opencode-mod-arm64-v8a.apk
-
-      - name: Sign both ABIs with the same keystore
-        # Kedua split harus ditandatangani kunci yang sama. Kalau tidak, upgrade
-        # dari APK 32-bit ke 64-bit (atau sebaliknya) ditolak Android sebagai
-        # signature mismatch. Keystore produksi diimpor sekali di langkah
-        # "Setup signing" dan dipakai Gradle untuk seluruh split; langkah ini
-        # hanya memverifikasi bahwa sertifikat kedua APK identik.
-        run: |
-          set -euo pipefail
-          OUT=android/app/build/outputs/apk/release
-          APKSIGNER=$(find "${ANDROID_HOME:-$HOME/Android/Sdk}" -path '*/build-tools/*/apksigner' -type f 2>/dev/null | sort -V | tail -1)
-          if [ -z "$APKSIGNER" ]; then
-            echo "::error::apksigner tidak ditemukan — tidak bisa membandingkan sertifikat kedua split"
-            exit 1
-          fi
-          # Ambil hanya baris SHA-256 dari sertifikat penandatangan; field ini
-          # selalu ada pada APK yang ditandatangani, tidak seperti keluaran
-          # `aapt2 dump badging` yang bisa berubah antar versi build-tools.
           for ABI in armeabi-v7a arm64-v8a; do
-            "$APKSIGNER" verify --print-certs "$OUT/app-$ABI-release.apk" \
-              | grep -i 'SHA-256 digest' | head -1 > "/tmp/cert-$ABI.txt"
-            if [ ! -s "/tmp/cert-$ABI.txt" ]; then
-              echo "::error::tidak bisa membaca sertifikat dari app-$ABI-release.apk"
+            SRC=$(find "$OUT" -name "*${ABI}*release*.apk" | head -1)
+            if [ -z "$SRC" ]; then
+              echo "::error::APK $ABI tidak ditemukan di $OUT"
+              ls -1 "$OUT"
               exit 1
             fi
+            cp "$SRC" "opencode-mod-${ABI}.apk"
           done
-          if ! diff -q /tmp/cert-armeabi-v7a.txt /tmp/cert-arm64-v8a.txt >/dev/null; then
-            echo "::error::sertifikat kedua split berbeda — upgrade antar ABI akan gagal"
-            cat /tmp/cert-armeabi-v7a.txt /tmp/cert-arm64-v8a.txt
-            exit 1
-          fi
-          echo "Kedua split memakai keystore yang sama: $(cat /tmp/cert-armeabi-v7a.txt)"
+
+      - name: Verify both ABIs share one signing certificate
+        # Kedua split harus ditandatangani kunci yang sama. Kalau tidak, upgrade
+        # dari APK 32-bit ke 64-bit (atau sebaliknya) ditolak Android sebagai
+        # signature mismatch. Baca sertifikat langsung dari META-INF/*.RSA di
+        # dalam APK (bukan keluaran apksigner yang bisa berubah), lalu bandingkan
+        # hash SHA-256-nya.
+        run: |
+          set -euo pipefail
+          OUT=android/app/build/outputs/apk/release
+          python3 - <<'PY'
+          import hashlib, pathlib, re, sys, zipfile
+
+          out = pathlib.Path("android/app/build/outputs/apk/release")
+          digests = {}
+          for abi in ("armeabi-v7a", "arm64-v8a"):
+            cands = list(out.glob(f"*{abi}*release*.apk"))
+            if not cands:
+              print(f"::error::APK {abi} tidak ditemukan di {out}", file=sys.stderr)
+              sys.exit(1)
+            with zipfile.ZipFile(cands[0]) as z:
+              certs = [n for n in z.namelist() if re.match(r"META-INF/[^/]+\.RSA$", n)]
+              if not certs:
+                print(f"::error::tidak ada berkas .RSA di {cands[0]}", file=sys.stderr)
+                sys.exit(1)
+              # Ambil sertifikat pertama yang ketemu; semua sertifikat dalam
+              # satu APK biasanya bersumber dari satu keystore.
+              data = z.read(certs[0])
+            digests[abi] = hashlib.sha256(data).hexdigest()
+            print(f"{abi}: certificate sha256 = {digests[abi]}")
+
+          if digests["armeabi-v7a"] != digests["arm64-v8a"]:
+            print("::error::sertifikat kedua split berbeda — upgrade antar ABI akan gagal", file=sys.stderr)
+            sys.exit(1)
+          print("Kedua split memakai keystore yang sama: " + digests["armeabi-v7a"])
+          PY
 
       - name: Generate SHA256SUMS for release assets
         # Setiap aset rilis perlu checksum supaya pengguna bisa memverifikasi

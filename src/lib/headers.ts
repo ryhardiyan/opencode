@@ -7,6 +7,7 @@
 export interface HeaderConfig {
   directory?: string
   auth?: { username: string; password: string }
+  custom?: Record<string, string>
 }
 
 // `btoa` is Latin1-only and throws a range error on any character outside
@@ -38,6 +39,19 @@ export function buildRequestHeaders(config: HeaderConfig): Record<string, string
       ? encodeURIComponent(config.directory)
       : config.directory
     headers["x-opencode-directory"] = encoded
+  }
+
+  if (config.custom) {
+    for (const [key, value] of Object.entries(config.custom)) {
+      const cleanKey = key.trim()
+      if (!cleanKey) continue
+      // Header names must be latin1-safe; values follow the same rule as the
+      // directory header above so non-ASCII input never throws on the wire.
+      const cleanValue = /[^\x00-\x7F]/.test(value ?? "")
+        ? encodeURIComponent(value ?? "")
+        : value ?? ""
+      headers[cleanKey] = cleanValue
+    }
   }
 
   if (config.auth) {

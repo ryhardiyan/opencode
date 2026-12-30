@@ -17,6 +17,10 @@ export interface ServerConnection {
   lastConnected?: number
   // Is this the active connection?
   active?: boolean
+  // Optional custom headers sent with every HTTP/SSE/health request to this
+  // server (e.g. CF-Access-Client-Id, CF-Access-Client-Secret, Authorization).
+  // Stored in SecureStore together with the connection record.
+  headers?: Record<string, string>
   // Which server API the last probe found. "v1" means the server predates the
   // /api/ rewrite (opencode <= 1.18.x) and gets the legacy transport from
   // sdk-v1.ts. Absent means "not probed yet", which behaves as v2.

@@ -72,6 +72,9 @@ export interface ClientConfig {
     username: string
     password: string
   }
+  // Optional custom headers sent with every request to this connection
+  // (populated from ServerConnection.headers, stored in SecureStore).
+  custom?: Record<string, string>
   // Which server API this connection speaks, as recorded by probeServer().
   // Omitted means "v2" (today's behaviour); "v1" routes to the legacy client in
   // sdk-v1.ts, which speaks the pre-1.19 routes (/session, /global/event,
