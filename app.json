@@ -2,7 +2,7 @@
   "expo": {
     "name": "Opencode Mod",
     "slug": "opencode-mod",
-    "version": "0.4.37",
+    "version": "0.4.38",
     "orientation": "default",
     "scheme": "opencode-mod",
     "userInterfaceStyle": "automatic",
@@ -35,7 +35,7 @@
     },
     "android": {
       "package": "ryhar.dev.opencode",
-      "versionCode": 65,
+      "versionCode": 66,
       "usesCleartextTraffic": true,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
