@@ -1,4 +1,4 @@
-package cc.agentlabs.opencode
+package ryhar.dev.opencode
 
 import android.os.Build
 import android.os.Bundle
