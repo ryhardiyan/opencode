@@ -1,10 +1,10 @@
 {
   "expo": {
-    "name": "OpenCode",
-    "slug": "opencode-mobile",
-    "version": "0.4.27",
-    "orientation": "portrait",
-    "scheme": "opencode",
+    "name": "Recode",
+    "slug": "recode-mobile",
+    "version": "0.4.37",
+    "orientation": "default",
+    "scheme": "recode",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "splash": {
@@ -14,18 +14,18 @@
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "cc.agentlabs.opencode",
+      "bundleIdentifier": "ryhar.dev.opencode",
       "buildNumber": "1",
       "entitlements": {
         "aps-environment": "production"
       },
       "infoPlist": {
-        "NSFaceIDUsageDescription": "Use Face ID to unlock OpenCode and access your sessions securely.",
-        "NSSpeechRecognitionUsageDescription": "OpenCode uses speech recognition so you can dictate prompts to your AI coding agent hands-free.",
-        "NSMicrophoneUsageDescription": "OpenCode uses the microphone to capture your voice when using speech-to-text input.",
-        "NSPhotoLibraryUsageDescription": "OpenCode can attach images from your photo library to messages to your AI coding agent.",
-        "NSCameraUsageDescription": "OpenCode can capture images with your camera and attach them to messages to your AI coding agent.",
-        "NSLocalNetworkUsageDescription": "OpenCode uses your local network to connect to self-hosted OpenCode servers running on your LAN.",
+        "NSFaceIDUsageDescription": "Use Face ID to unlock Recode and access your sessions securely.",
+        "NSSpeechRecognitionUsageDescription": "Recode uses speech recognition so you can dictate prompts to your AI coding agent hands-free.",
+        "NSMicrophoneUsageDescription": "Recode uses the microphone to capture your voice when using speech-to-text input.",
+        "NSPhotoLibraryUsageDescription": "Recode can attach images from your photo library to messages to your AI coding agent.",
+        "NSCameraUsageDescription": "Recode can capture images with your camera and attach them to messages to your AI coding agent.",
+        "NSLocalNetworkUsageDescription": "Recode uses your local network to connect to self-hosted Recode servers running on your LAN.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true,
           "NSAllowsArbitraryLoadsInWebContent": false
@@ -34,8 +34,8 @@
       }
     },
     "android": {
-      "package": "cc.agentlabs.opencode",
-      "versionCode": 54,
+      "package": "ryhar.dev.opencode",
+      "versionCode": 65,
       "usesCleartextTraffic": true,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -49,14 +49,15 @@
     "plugins": [
       "expo-router",
       "./plugins/withKeyboardInsets",
-      "./plugins/withAbiSupport",
+      "./plugins/withAndroidMinSdk",
+      "./plugins/withAndroidReleaseOptimization",
       "expo-secure-store",
       "expo-local-authentication",
       [
         "@sentry/react-native/expo",
         {
-          "organization": "vibetechnologies",
-          "project": "opencode-mobile"
+          "organization": "ryhardev",
+          "project": "recode-mobile"
         }
       ],
       [
@@ -70,9 +71,9 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "OpenCode can attach images from your photo library to messages to your AI coding agent.",
-          "cameraPermission": "OpenCode can capture images with your camera and attach them to messages to your AI coding agent.",
-          "microphonePermission": "OpenCode uses the microphone to capture your voice when using speech-to-text input."
+          "photosPermission": "Recode can attach images from your photo library to messages to your AI coding agent.",
+          "cameraPermission": "Recode can capture images with your camera and attach them to messages to your AI coding agent.",
+          "microphonePermission": "Recode uses the microphone to capture your voice when using speech-to-text input."
         }
       ],
       [

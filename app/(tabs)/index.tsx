@@ -17,6 +17,7 @@ import {
   Linking,
 } from "react-native"
 import { router, useFocusEffect } from "expo-router"
+import { useIsFocused } from "@react-navigation/native"
 import { Ionicons } from "@expo/vector-icons"
 import { useTranslation } from "react-i18next"
 import { useSessions } from "../../src/stores/sessions"
@@ -103,6 +104,13 @@ type ListRow =
   | { type: "header"; directory: string; shortName: string; count: number; collapsed: boolean }
   | { type: "session"; session: Session }
 
+// Module-level keyExtractor (#262): inline list props change identity per
+// render and re-run VirtualizedList's window update; the session list
+// keeps the same stable shape as the transcript list.
+function rowKeyExtractor(row: ListRow): string {
+  return row.type === "header" ? `dir:${row.directory}` : row.session.id
+}
+
 function GroupHeader({
   row,
   isDark,
@@ -163,18 +171,24 @@ export default function SessionsScreen() {
   const creatingInFlight = useRef(false)
   const [serverProjects, setServerProjects] = useState<Project[]>([])
 
-  const { sessions, isLoading, error, loadSessions, createSession, deleteSession } = useSessions()
-  const {
-    activeConnection,
-    client,
-    currentProject,
-    serverHome,
-    refreshProject,
-    clientForDirectory,
-    switchDirectory,
-    addRecentDirectory,
-    recentDirectories,
-  } = useConnections()
+  // Selector-narrowed (#262 round 2 sibling sweep): whole-store
+  // subscriptions re-render the list on any store set(), including
+  // per-token churn from an open session.
+  const sessions = useSessions((s) => s.sessions)
+  const isLoading = useSessions((s) => s.isLoading)
+  const error = useSessions((s) => s.error)
+  const loadSessions = useSessions((s) => s.loadSessions)
+  const createSession = useSessions((s) => s.createSession)
+  const deleteSession = useSessions((s) => s.deleteSession)
+  const activeConnection = useConnections((s) => s.activeConnection)
+  const client = useConnections((s) => s.client)
+  const currentProject = useConnections((s) => s.currentProject)
+  const serverHome = useConnections((s) => s.serverHome)
+  const refreshProject = useConnections((s) => s.refreshProject)
+  const clientForDirectory = useConnections((s) => s.clientForDirectory)
+  const switchDirectory = useConnections((s) => s.switchDirectory)
+  const addRecentDirectory = useConnections((s) => s.addRecentDirectory)
+  const recentDirectories = useConnections((s) => s.recentDirectories)
   const authError = useEvents((s) => s.authError)
   const transport = useEvents((s) => s.transport)
   const reconnect = useEvents((s) => s.connect)
@@ -201,7 +215,7 @@ export default function SessionsScreen() {
 
   // Flatten sessions into header+item rows. Skip headers entirely when
   // everything lives in one directory — a lone header adds noise, not clarity.
-  const rows = useMemo<ListRow[]>(() => {
+  const liveRows = useMemo<ListRow[]>(() => {
     const groups = groupByDirectory(sessions)
     if (groups.length <= 1) {
       return sessions.map((session) => ({ type: "session", session }))
@@ -222,6 +236,21 @@ export default function SessionsScreen() {
     }
     return out
   }, [sessions, collapsedDirs])
+
+  // Frozen rows while unfocused (#357 recurrence, docs/transcript-list.md
+  // invariant 4): this list stays mounted under the pushed session
+  // screen, and the global store keeps churning (selectSession commit,
+  // SSE, a late loadSessions resolve reordering rows). Applying those
+  // updates here generated Fabric mount moves against views the push/pop
+  // transition still retained — the OPENCODE-MOBILE-7 producer. The
+  // snapshot applies fresh rows only while focused; the useFocusEffect
+  // refetch below already refreshes the store on focus, so nothing is
+  // lost by holding the snapshot while covered.
+  const isFocused = useIsFocused()
+  const [rows, setRows] = useState<ListRow[]>(liveRows)
+  useEffect(() => {
+    if (isFocused) setRows(liveRows)
+  }, [isFocused, liveRows])
 
   // Fetch server-known projects when the new session modal opens
   useEffect(() => {
@@ -309,6 +338,21 @@ export default function SessionsScreen() {
       )
     },
     [deleteSession, t],
+  )
+
+  const renderRow = useCallback(
+    ({ item: row }: { item: ListRow }) =>
+      row.type === "header" ? (
+        <GroupHeader row={row} isDark={isDark} onToggle={() => toggleGroup(row.directory)} />
+      ) : (
+        <SessionItem
+          session={row.session}
+          isDark={isDark}
+          onRename={() => handleRename(row.session)}
+          onDelete={() => handleDelete(row.session)}
+        />
+      ),
+    [isDark, toggleGroup, handleRename, handleDelete],
   )
 
   const onCreateSession = async () => {
@@ -550,21 +594,15 @@ export default function SessionsScreen() {
 
       <UpdateBanner isDark={isDark} />
 
-      <FlatList
-        data={rows}
-        keyExtractor={(row) => (row.type === "header" ? `dir:${row.directory}` : row.session.id)}
-        renderItem={({ item: row }) =>
-          row.type === "header" ? (
-            <GroupHeader row={row} isDark={isDark} onToggle={() => toggleGroup(row.directory)} />
-          ) : (
-            <SessionItem
-              session={row.session}
-              isDark={isDark}
-              onRename={() => handleRename(row.session)}
-              onDelete={() => handleDelete(row.session)}
-            />
-          )
-        }
+      {/* removeClippedSubviews off (#357, docs/transcript-list.md):
+          this full-screen list stays mounted under the pushed session
+          screen while push/pop transitions retain its views. Rows are
+          frozen while unfocused (above), so it no longer re-renders
+          from the global store under the transition; clipping stays
+          off as the parallel-producer closure. All sibling lists are
+          now explicit false too (table in the doc). */}
+      <FlatList data={rows} keyExtractor={rowKeyExtractor} renderItem={renderRow}
+        removeClippedSubviews={false}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={isDark ? "#ffffff" : "#0a0a0a"} />
         }
@@ -579,7 +617,7 @@ export default function SessionsScreen() {
             </View>
           )
         }
-        contentContainerStyle={sessions.length === 0 ? styles.emptyContent : undefined}
+        contentContainerStyle={rows.length === 0 ? styles.emptyContent : undefined}
       />
 
       {/* FAB to create new session */}

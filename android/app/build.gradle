@@ -83,48 +83,37 @@ def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
 apply from: new File(["node", "--print", "require('path').dirname(require.resolve('@sentry/react-native/package.json'))"].execute().text.trim(), "sentry.gradle")
 
+// #330 sentry-gradle-plugin start (docs/android-release-optimization.md)
+apply plugin: "io.sentry.android.gradle"
+
+sentry {
+    autoInstallation { enabled = false }
+    includeProguardMapping = true
+    autoUploadProguardMapping = shouldSentryAutoUpload()
+    tracingInstrumentation { enabled = false }
+    uploadNativeSymbols = false
+    autoUploadNativeSymbols = false
+    includeNativeSources = false
+    includeSourceContext = false
+    dexguardEnabled = false
+    includeDependenciesReport = false
+    telemetry = false
+}
+// #330 sentry-gradle-plugin end
+
 android {
     ndkVersion rootProject.ext.ndkVersion
 
     buildToolsVersion rootProject.ext.buildToolsVersion
     compileSdk rootProject.ext.compileSdkVersion
 
-    // --- 32-bit (armeabi-v7a) + 64-bit (arm64-v8a) ARM support -------------
-    // Single source of truth: reactNativeArchitectures in gradle.properties.
-    // Override on the CLI for emulator builds, e.g.
-    //   ./gradlew assembleDebug -PreactNativeArchitectures=x86_64
-    def enabledAbis = (findProperty('reactNativeArchitectures') ?: 'armeabi-v7a,arm64-v8a')
-            .split(',')*.trim().findAll { it }
-
-    // Per-ABI artifacts are OFF by default so the canonical app-release.apk
-    // path used by build.yml / publish-fdroid.yml / F-Droid metadata stays
-    // untouched. Enable to additionally emit app-armeabi-v7a-release.apk,
-    // app-arm64-v8a-release.apk and app-universal-release.apk:
-    //   ./gradlew assembleRelease -Pandroid.enableAbiSplits=true
-    if ((findProperty('android.enableAbiSplits') ?: 'false').toBoolean()) {
-        splits {
-            abi {
-                reset()
-                enable true
-                universalApk true
-                include(*enabledAbis)
-            }
-        }
-    }
-
-    namespace 'cc.agentlabs.opencode'
+    namespace 'ryhar.dev.opencode'
     defaultConfig {
-        applicationId 'cc.agentlabs.opencode'
+        applicationId 'ryhar.dev.opencode'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 54
-        versionName "0.4.27"
-
-        // Explicit ABI whitelist: guarantees 32-bit ARM libs are packaged
-        // even if a dependency or the RN plugin tries to narrow the target.
-        ndk {
-            abiFilters(*enabledAbis)
-        }
+        versionCode 65
+        versionName "0.4.37"
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
 
@@ -186,7 +175,7 @@ android {
             def enableShrinkResources = findProperty('android.enableShrinkResourcesInReleaseBuilds') ?: 'false'
             shrinkResources enableShrinkResources.toBoolean()
             minifyEnabled enableMinifyInReleaseBuilds
-            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             def enablePngCrunchInRelease = findProperty('android.enablePngCrunchInReleaseBuilds') ?: 'true'
             crunchPngs enablePngCrunchInRelease.toBoolean()
         }

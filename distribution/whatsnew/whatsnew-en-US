@@ -1,3 +1,5 @@
-v0.4.27 — Connection probe handles non-ASCII passwords
+v0.4.37 — Crash fixes
 
-• Adding a connection with a non-ASCII username or password no longer crashes the app — the probe now handles any characters.
+• Fixed a crash loop that could happen when a server returned an unexpected session list.
+• Fixed a native crash when opening screens, and a double navigation when tapping a notification.
+• Smaller optimized Android build, and a clearer message when sign-in sends no credentials.

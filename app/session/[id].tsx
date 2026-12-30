@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback, useMemo } from "react"
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, useCallback, useMemo } from "react"
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   TouchableOpacity,
   StyleSheet,
   useColorScheme,
+  Share,
   KeyboardAvoidingView,
   Keyboard,
   Platform,
@@ -15,6 +16,7 @@ import {
   ToastAndroid,
   useWindowDimensions,
   type CellRendererProps,
+  type LayoutChangeEvent,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
 } from "react-native"
@@ -28,6 +30,7 @@ import * as Clipboard from "expo-clipboard"
 import type BottomSheet from "@gorhom/bottom-sheet"
 import {
   MessageBubble,
+  SequenceRow,
   PermissionPrompt,
   QuestionPrompt,
   StatusIndicator,
@@ -37,6 +40,7 @@ import {
   ImageAttachments,
   SessionInfo,
   MessageTextSheet,
+  SessionActionsSheet,
   SubagentSection,
   type SlashCommand,
   type Attachment,
@@ -46,17 +50,61 @@ import { useEvents, refreshPending } from "../../src/stores/events"
 import { useConnections } from "../../src/stores/connections"
 import { useAuth } from "../../src/stores/auth"
 import { useCatalog } from "../../src/stores/catalog"
+import { useSettings } from "../../src/stores/settings"
 import { useSpeech } from "../../src/lib/speech"
 import { messagePartsToSelectableText } from "../../src/lib/message-text"
-import { shouldAutoScroll, shouldShowScrollButton, transcriptSignature } from "../../src/lib/auto-scroll"
+import { sessionToJSON, sessionToMarkdown } from "../../src/lib/export-session"
+import { planCompareTargets, runCompare, type CompareResult } from "../../src/lib/compare-run"
+import { boundForDisplay, chunkText } from "../../src/lib/text-bounds"
+import { isAtBottom, shouldAutoScroll, shouldShowScrollButton, transcriptSignature } from "../../src/lib/auto-scroll"
 import { MessageNavigation } from "../../src/lib/message-navigation"
+import {
+  anchorReferenceDelta,
+  anchorReferencePair,
+  anchorWithinRow,
+  buildLayoutTable,
+  buildMessageRows,
+  indexAtOffset,
+  layoutForIndex,
+  loadOlderDistTrigger,
+  isOldestRowViewable,
+  edgeIntentNext,
+  recordMeasuredHeight,
+  type LayoutTable,
+  type MessageRow,
+} from "../../src/lib/list-layout"
+import type { Message, Part } from "../../src/lib/sdk"
 import {
   jsKeyboardPaddingApplies,
   keyboardPadding,
   keyboardVerticalOffset,
 } from "../../src/lib/keyboard-offset"
-import { composerMaxHeight } from "../../src/lib/session-layout"
+import { composerMaxHeight, estimateMessageRowHeightPx } from "../../src/lib/session-layout"
 import { sessionCostText } from "../../src/lib/session-cost"
+import {
+  anchoredMemberAtIntraOffset,
+  buildSequenceIndex,
+  collapseSequences,
+  estimateSequenceHeaderPx,
+  estimateSequenceRowHeightPx,
+  initialSequenceState,
+  mapDisplayRowKey,
+  messageDisplayRows,
+  messageNeighbors,
+  messageRowKey,
+  mountedSequenceMembers,
+  sequenceHeightVersion,
+  sequenceMemberTopOffset,
+  sequenceStateReducer,
+  showMoreState,
+  withMemberSignature,
+  SEQUENCE_SHOW_MORE_PX,
+  type AnchorCellLayout,
+  type DisplayRow,
+  type SequenceEntry,
+} from "../../src/lib/chat-sequence-collapse"
+import { resolveLocale } from "../../src/lib/i18n/locale-resolve"
+import { deviceLocaleTags } from "../../src/lib/i18n/config"
 
 // --- Builtin slash commands ---
 const BUILTIN_COMMANDS: SlashCommand[] = [
@@ -89,6 +137,88 @@ function getShortDir(dir?: string): string | null {
   return parts[parts.length - 1] || null
 }
 
+type Row = MessageRow<Message, Part[]>
+// Display rows (#360): in Ultra Compact a sequence of empty assistant
+// steps is one row; in every mode keys are namespaced (msg:{id} /
+// seq:{oldestId}) so ids can never collide across row kinds.
+type Display = DisplayRow<Message, Part[]>
+
+// Scroll-anchor identity (#360 AC8): the anchor carries the anchored
+// MEMBER id, not only its display-row key — the row key changes kind
+// across mode switch / paging prepend / split / merge (msg:{id} <->
+// seq:{oldestId}), and compensation must follow the member.
+function displayMemberIds(row: Display): string[] {
+  return row.kind === "sequence" ? row.members.map((member) => member.message.id) : [row.row.message.id]
+}
+
+interface AnchorSnapshot {
+  ids: string[]
+  table: LayoutTable
+  display: Display[]
+  sequences: Map<string, SequenceEntry>
+  memberHeights: Map<string, number>
+  headerHeights: Map<string, number>
+  memberSignatures: Readonly<Record<string, string>>
+  fontScale: number
+}
+
+// Intra-cell layout of an expanded sequence for anchor references:
+// measured header/member heights when available, §6 estimates until
+// then. Header/show-more margins (16) are part of the cell geometry.
+function anchorCellForRow(
+  row: Display,
+  entry: SequenceEntry | undefined,
+  memberHeights: ReadonlyMap<string, number>,
+  headerHeights: ReadonlyMap<string, number>,
+  memberSignatures: Readonly<Record<string, string>>,
+  fontScale: number,
+): AnchorCellLayout | null {
+  if (row.kind !== "sequence" || !entry?.expanded) return null
+  const mounted = mountedSequenceMembers(row.members, entry)
+  const showMore = showMoreState(entry)
+  return {
+    headerHeight:
+      (headerHeights.get(row.key) ?? estimateSequenceHeaderPx(row.summary.hasSubline, fontScale)) + 16,
+    showMoreAboveHeight:
+      showMore.visible && entry.windowAnchor === "tail" ? SEQUENCE_SHOW_MORE_PX + 16 : 0,
+    mountedMemberIds: mounted.map((member) => member.message.id),
+    memberHeights: Object.fromEntries(
+      mounted.map((member) => {
+        const key = messageRowKey(member.message.id)
+        const measured = memberHeights.get(`${key}|${memberSignatures[key] ?? "default"}`)
+        return [key, measured ?? estimateMessageRowHeightPx(member.message, member.parts)] as const
+      }),
+    ),
+  }
+}
+
+// Stable empty data for the route/store mismatch state (#357 recurrence):
+// a fresh [] per render would re-run the list window update on every
+// store set() while this screen is stacked unfocused.
+const EMPTY_ROWS: Row[] = []
+const EMPTY_DISPLAY: Display[] = []
+
+// Stable FlatList props (#262): VirtualizedList re-runs its window update
+// whenever a prop changes identity, and per-render literals (inline
+// keyExtractor, a fresh maintainVisibleContentPosition object) feed the
+// nested-update cascade behind "Maximum update depth exceeded".
+// Module-level values never change identity across renders.
+//
+// Round 2 (#262): maintainVisibleContentPosition is REMOVED. Its JS-side
+// pending-scroll freeze and native cell-anchor offset shifts are feedback
+// inputs to the same window update (Stage 1 round 2, sweep item 11).
+// The insert-jump it compensated is handled by the nav-anchor offset
+// compensation below (layout effect on the metrics table), which moves
+// the scroll offset by exactly the anchor row's table-offset delta.
+
+function messageKeyExtractor(item: Display): string {
+  return item.key
+}
+
+// Must match s.messageList paddingTop so getItemLayout offsets line up
+// with measured cell frames (a cell's layout.y includes content padding).
+const MESSAGE_LIST_TOP_PADDING = 16
+
 export default function SessionScreen() {
   const { id, directory } = useLocalSearchParams<{ id: string; directory?: string }>()
   const router = useRouter()
@@ -96,13 +226,57 @@ export default function SessionScreen() {
   const isDark = colorScheme === "dark"
   const insets = useSafeAreaInsets()
   const { t } = useTranslation()
+  const { locale, showMessageTimestamps } = useSettings()
+  // Timestamps follow the resolved app locale (same resolution the UI
+  // catalogs use), not the raw device locale: under "system" an unsupported
+  // device tag (fr-FR) or a regional variant (zh-TW, en-GB) must format in
+  // the catalog locale the UI actually renders in.
+  const timestampLocale = resolveLocale(locale, deviceLocaleTags())
 
-  const flatListRef = useRef<FlatList>(null)
+  const flatListRef = useRef<FlatList<Display>>(null)
   const modelSheetRef = useRef<BottomSheet>(null)
   const variantSheetRef = useRef<BottomSheet>(null)
   const [input, setInput] = useState("")
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [showInfo, setShowInfo] = useState(false)
+  const [showActions, setShowActions] = useState(false)
+  const [compareRunning, setCompareRunning] = useState(false)
+  const [compareResults, setCompareResults] = useState<CompareResult[]>([])
+
+  // Chat display mode (issue #320): the mode is a global setting; group
+  // expansion lives here in a set keyed by message id so it survives
+  // FlatList cell recycling while scrolling and resets on app restart.
+  // Collapsed is always the initial state in Compact/Messages Only.
+  const chatDisplayMode = useSettings((state) => state.chatDisplayMode)
+  const chatDisplayHintSeen = useSettings((state) => state.chatDisplayHintSeen)
+  const settingsLoaded = useSettings((state) => state.loaded)
+  const setChatDisplayMode = useSettings((state) => state.setChatDisplayMode)
+  const dismissChatDisplayHint = useSettings((state) => state.dismissChatDisplayHint)
+  // Chip expansion keys are msg:{id} in all modes (#360 §4.4): one key
+  // function, shared across mode switches, collision-free vs seq: keys.
+  const [expandedActivity, setExpandedActivity] = useState<ReadonlySet<string>>(() => new Set())
+  const toggleActivity = useCallback((messageID: string) => {
+    const key = messageRowKey(messageID)
+    setExpandedActivity((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
+  // Ultra Compact sequence expansion/window state (#360 §4.4): the pure
+  // reducer owns seq:{id} entries; the chip set above owns only msg: keys.
+  const [seqState, dispatchSeq] = useReducer(sequenceStateReducer, chatDisplayMode, initialSequenceState)
+  const toggleSequence = useCallback((key: string) => dispatchSeq({ type: "toggle", key }), [])
+  const showMoreSequence = useCallback((key: string) => dispatchSeq({ type: "showMore", key }), [])
+  const sequenceCellMounted = useCallback((key: string) => dispatchSeq({ type: "cellMounted", key }), [])
+  const sequenceCellUnmounted = useCallback((key: string) => dispatchSeq({ type: "cellUnmounted", key }), [])
+  // Member structural signatures for sequence height versions (#360 §6),
+  // reported by expanded members only, deduplicated here.
+  const [memberSignatures, setMemberSignatures] = useState<Readonly<Record<string, string>>>({})
+  const onMemberSignature = useCallback((messageID: string, signature: string) => {
+    setMemberSignatures((prev) => withMemberSignature(prev, messageID, signature))
+  }, [])
   const { width: windowWidth, height: windowHeight, fontScale } = useWindowDimensions()
   const [keyboardHeight, setKeyboardHeight] = useState(() => Keyboard.metrics()?.height ?? 0)
   const [keyboardY, setKeyboardY] = useState<number | null>(null)
@@ -135,27 +309,45 @@ export default function SessionScreen() {
   // Raw text of the message opened in the full-screen selection sheet
   const [textSheet, setTextSheet] = useState<string | null>(null)
 
-  const {
-    currentSession,
-    messages,
-    parts,
-    isLoading,
-    loadingMore,
-    hasMore,
-    error,
-    selectSession,
-    sendMessage,
-    abortSession,
-    loadOlderMessages,
-    revertToMessage,
-    unrevertSession,
-  } = useSessions()
+  // Selector-narrowed store subscriptions (#262 round 2): a whole-store
+  // subscription re-renders this screen — and re-runs VirtualizedList's
+  // window update — on ANY store set(), including per-token sessions/
+  // events churn unrelated to the fields read here. Each selector below
+  // re-renders only when its own field changes.
+  const currentSession = useSessions((s) => s.currentSession)
+  const messages = useSessions((s) => s.messages)
+  const parts = useSessions((s) => s.parts)
+  const storeLoading = useSessions((s) => s.isLoading)
+  // Route/store binding gate (#357 recurrence, docs/transcript-list.md
+  // invariant 4): currentSession/messages are a single global store, and
+  // stacked screens stay mounted under a pushed one. Rendering rows
+  // while the store is bound to a DIFFERENT session made every unfocused
+  // transcript churn cells (Fabric mount moves) during/after push/pop
+  // transitions — moves against views the transition still retained,
+  // the OPENCODE-MOBILE-7 producer. Rows render only when the store is
+  // bound to this route's id; a mismatch is empty data under the opaque
+  // loading overlay, so the previous session's rows never show either.
+  const sessionBound = currentSession?.id === id
+  const isLoading = storeLoading || !sessionBound
+  const loadingMore = useSessions((s) => s.loadingMore)
+  const hasMore = useSessions((s) => s.hasMore)
+  const droppedParts = useSessions((s) => s.droppedParts)
+  const historyLimited = useSessions((s) => s.historyLimited)
+  const couldntLoad = useSessions((s) => s.couldntLoad)
+  const error = useSessions((s) => s.error)
+  const selectSession = useSessions((s) => s.selectSession)
+  const sendMessage = useSessions((s) => s.sendMessage)
+  const abortSession = useSessions((s) => s.abortSession)
+  const loadOlderMessages = useSessions((s) => s.loadOlderMessages)
+  const revertToMessage = useSessions((s) => s.revertToMessage)
+  const unrevertSession = useSessions((s) => s.unrevertSession)
 
   // Derive sending state for this specific session
   const isSending = useSessions((s) => !!(currentSession && s.sending[currentSession.id]))
 
-  const { authenticateForMessage } = useAuth()
-  const { client, clientForDirectory } = useConnections()
+  const authenticateForMessage = useAuth((s) => s.authenticateForMessage)
+  const client = useConnections((s) => s.client)
+  const clientForDirectory = useConnections((s) => s.clientForDirectory)
 
   // Use directory-aware client for sessions that belong to a project other than the active one
   const sessionClient = useMemo(
@@ -163,17 +355,19 @@ export default function SessionScreen() {
     [currentSession?.directory, clientForDirectory, client],
   )
 
-  // Catalog
-  const catalog = useCatalog()
-  const agents = Array.isArray(catalog.agents) ? catalog.agents : []
-  const serverCommands = Array.isArray(catalog.commands) ? catalog.commands : []
-  const providers = Array.isArray(catalog.providers) ? catalog.providers : []
-  const agent = catalog.agent || ""
-  const model = catalog.model
-  const setModel = catalog.setModel
-  const variant = catalog.variant
-  const setVariant = catalog.setVariant
-  const cycleAgent = catalog.cycleAgent
+  // Catalog (selector-narrowed, #262 round 2 — see sessions note above)
+  const catalogAgents = useCatalog((s) => s.agents)
+  const catalogCommands = useCatalog((s) => s.commands)
+  const catalogProviders = useCatalog((s) => s.providers)
+  const agents = Array.isArray(catalogAgents) ? catalogAgents : []
+  const serverCommands = Array.isArray(catalogCommands) ? catalogCommands : []
+  const providers = Array.isArray(catalogProviders) ? catalogProviders : []
+  const agent = useCatalog((s) => s.agent) || ""
+  const model = useCatalog((s) => s.model)
+  const setModel = useCatalog((s) => s.setModel)
+  const variant = useCatalog((s) => s.variant)
+  const setVariant = useCatalog((s) => s.setVariant)
+  const cycleAgent = useCatalog((s) => s.cycleAgent)
 
   // Permission & question state
   const sessionID = currentSession?.id
@@ -190,7 +384,6 @@ export default function SessionScreen() {
   // `navigation` is already taken by expo-router's useNavigation below,
   // hence the short name.
   const nav = useRef(new MessageNavigation()).current
-  const navRetry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const navAttempts = useRef(0)
   // Set by a Previous tap at the oldest loaded message while older pages
   // exist: the load is in flight, advance into the new batch when it lands.
@@ -199,6 +392,111 @@ export default function SessionScreen() {
   // -1 while unknown. Mirrored into state so the strip counter and the
   // Previous/Next disabled states re-render on scroll and content change.
   const [currentNavIndex, setCurrentNavIndex] = useState(-1)
+  // Ref mirror of currentNavIndex (#262 round 2): the index is computed
+  // OUTSIDE the state updater and dispatched only on an actual change.
+  // The old functional-updater shape could not eager-bail, so every
+  // throttled scroll event scheduled a screen render (and a list window
+  // update) even when the index was unchanged.
+  const currentNavIndexRef = useRef(-1)
+  const dispatchNavIndex = useCallback(() => {
+    const next = nav.current()
+    if (currentNavIndexRef.current !== next) {
+      currentNavIndexRef.current = next
+      setCurrentNavIndex(next)
+    }
+  }, [nav])
+  // Last drag start (#262 round 2): auto-follow is suppressed briefly
+  // after the user grabs the list, so a token landing inside the 100ms
+  // scroll-throttle window cannot yank the list back to the bottom on a
+  // stale offset reading.
+  const lastDragAtRef = useRef(0)
+  // Live scroll offset for the auto-follow effect and the anchor
+  // compensation above: refs, not state, so scroll frames never
+  // re-render the screen.
+  const scrollOffsetRef = useRef(0)
+  const nearEndRef = useRef(false)
+  // Live list metrics for the parked-edge load-older recovery (#331):
+  // content size and viewport height tracked outside scroll events
+  // (onContentSizeChange / onLayout are not throttled), so the chain
+  // trigger can compute distance-to-end on a timer even when the
+  // trailing scroll event was throttled away at the pinned edge.
+  const contentSizeRef = useRef(0)
+  const viewportHeightRef = useRef(0)
+  // Event-consistent distance-to-end (from the last scroll event's own
+  // metrics) and native viewability of the oldest row. Content-size
+  // arithmetic across separately-updated refs overstates the distance
+  // by the cumulative row-height estimate error (run 47966596556:
+  // measured dist=8095px at the pinned edge), which starved every
+  // distance band; viewability is native-measured and cannot drift.
+  const distToEndRef = useRef(Number.POSITIVE_INFINITY)
+  // Last user-driven scroll event time: insert-jump compensation must
+  // not fight an active user scroll (see compensation effect).
+  const lastUserScrollAtRef = useRef(0)
+  const oldestViewableRef = useRef(false)
+  const messageCountRef = useRef(0)
+  const viewabilityConfigRef = useRef({ itemVisiblePercentThreshold: 1 })
+  const onViewableItemsChangedRef = useRef(
+    ({ viewableItems }: { viewableItems: Array<{ index: number | null }> }) => {
+      oldestViewableRef.current = isOldestRowViewable(
+        viewableItems.map((v) => v.index ?? -1),
+        messageCountRef.current,
+      )
+    },
+  )
+  const parkedOffsetRef = useRef(0)
+  const parkedTicksRef = useRef(0)
+  // Edge intent (#331 hp7b, run 48050495239): once an edge trigger
+  // engages, paging intent holds across prepends (a fallback prepend
+  // adds ~66 viewports, so distance bands alone stall the chain
+  // until full re-traversal). Anchor = offset at engagement; intent
+  // clears when the reader scrolls back toward newer past the
+  // deadband, when older pages run out, or when interval retries
+  // stop producing growth (refused/stalled load).
+  const edgeIntentRef = useRef(false)
+  const edgeIntentAnchorRef = useRef(0)
+  const edgeIntentStallRef = useRef(0)
+  const edgeIntentLengthRef = useRef(-1)
+
+  // Stable list metrics (#262, see src/lib/list-layout.ts): row wrappers
+  // keep identity per message id across streamed tokens, measured heights
+  // are cached by id, and the getItemLayout table is rebuilt at most once
+  // per animation frame after a real height change — never synchronously
+  // from a layout callback.
+  const rowCache = useRef(new Map<string, Row>()).current
+  const heightCache = useRef(new Map<string, number>()).current
+  // Measured member/header heights for intra-cell anchor offsets (#360
+  // AC8): members keyed msg:{id} + structural signature, headers by
+  // sequence key. Estimates stand in until first measurement (§6).
+  const memberHeightCache = useRef(new Map<string, number>()).current
+  const headerHeightCache = useRef(new Map<string, number>()).current
+  const [layoutVersion, setLayoutVersion] = useState(0)
+  const layoutRaf = useRef<ReturnType<typeof requestAnimationFrame> | null>(null)
+  const seekRaf = useRef<ReturnType<typeof requestAnimationFrame> | null>(null)
+  // Ref mirror of showScrollButton so handleScroll only dispatches the
+  // setter when the boolean actually flips (#262 cascade breaker).
+  const showScrollButtonRef = useRef(false)
+
+  const scheduleLayoutBump = useCallback(() => {
+    if (layoutRaf.current != null) return
+    layoutRaf.current = requestAnimationFrame(() => {
+      layoutRaf.current = null
+      setLayoutVersion((v) => v + 1)
+    })
+  }, [])
+
+  const recordHeight = useCallback(
+    (messageId: string, height: number) => {
+      if (recordMeasuredHeight(heightCache, messageId, height)) scheduleLayoutBump()
+    },
+    [heightCache, scheduleLayoutBump],
+  )
+
+  const cancelScheduledSeek = useCallback(() => {
+    if (seekRaf.current != null) {
+      cancelAnimationFrame(seekRaf.current)
+      seekRaf.current = null
+    }
+  }, [])
 
   // SSE reconnect banner
   const reconnectAttempts = useEvents((s) => s.reconnectAttempts)
@@ -245,18 +543,395 @@ export default function SessionScreen() {
   // message sent concurrently with a revert isn't hidden.
   const revertMessageID = currentSession?.revert?.messageID
 
-  // Inverted FlatList: data is reversed (newest first) so newest renders at bottom
+  // Inverted FlatList: data is reversed (newest first) so newest renders
+  // at bottom. Wrappers are reused per message id while the message and
+  // its parts are unchanged (#262): without this every streamed token
+  // minted fresh row objects for the whole transcript, defeating cell
+  // bail-outs and feeding VirtualizedList's window-update cascade.
   const messageData = useMemo(
     () =>
-      (messages || [])
-        .filter((msg) => !revertMessageID || msg.id.startsWith("temp-") || msg.id < revertMessageID)
-        .map((msg) => ({
-          message: msg,
-          parts: (parts && parts[msg.id]) || [],
-        }))
-        .reverse(),
-    [messages, parts, revertMessageID],
+      sessionBound
+        ? buildMessageRows(messages || [], parts, rowCache, (msg) =>
+            !revertMessageID || msg.id.startsWith("temp-") || msg.id < revertMessageID,
+          )
+        : EMPTY_ROWS,
+    [sessionBound, messages, parts, revertMessageID, rowCache],
   )
+
+  // Display rows (#360): Ultra Compact collapses runs of >= 2 empty
+  // assistant steps into one sequence row (formation over oldest-first
+  // rows, reversed for the inverted list); other modes keep one row per
+  // message with namespaced keys. The collapse cache keeps unchanged
+  // display rows referentially stable across streamed tokens (#262).
+  const sequenceCache = useRef(new Map<string, unknown>()).current
+  const displayData = useMemo<Display[]>(() => {
+    if (!sessionBound) return EMPTY_DISPLAY
+    if (chatDisplayMode !== "ultra") return messageDisplayRows(messageData, sequenceCache)
+    const oldestFirst = [...messageData].reverse()
+    return collapseSequences(oldestFirst, droppedParts, sequenceCache).reverse()
+  }, [sessionBound, messageData, chatDisplayMode, droppedParts, sequenceCache])
+
+  // Sequence reducer wiring (#360 §4.4): membership/modeEnter/sessionReset
+  // dispatch synchronously during render (render-phase state adjustment)
+  // before ultra cells mount, guarded by a dispatch signature so an
+  // unchanged index never re-dispatches. Mode switches dispatch only on
+  // ultra-boundary crossings.
+  const sequenceIndex = useMemo(
+    () =>
+      chatDisplayMode === "ultra" && sessionBound
+        ? buildSequenceIndex([...displayData].reverse(), [...messageData].reverse(), droppedParts)
+        : null,
+    [chatDisplayMode, sessionBound, displayData, messageData, droppedParts],
+  )
+  const [seqDispatch, setSeqDispatch] = useState<{ key: string; sessionId: string }>({ key: "", sessionId: "" })
+  const seqDispatchKey = `${id}|${chatDisplayMode}|${sequenceIndex ? JSON.stringify(sequenceIndex) : ""}`
+  if (seqDispatchKey !== seqDispatch.key) {
+    const sessionChanged = seqDispatch.sessionId !== "" && seqDispatch.sessionId !== id
+    setSeqDispatch({ key: seqDispatchKey, sessionId: id })
+    if (sessionChanged) dispatchSeq({ type: "sessionReset", mode: chatDisplayMode })
+    if (chatDisplayMode === "ultra" && sequenceIndex) {
+      if (sessionChanged || seqState.mode === "ultra") {
+        dispatchSeq({ type: "membership", nextIndex: sequenceIndex })
+      } else {
+        dispatchSeq({ type: "modeEnter", nextIndex: sequenceIndex })
+      }
+    } else if (!sessionChanged && seqState.mode === "ultra") {
+      dispatchSeq({ type: "modeExit", toMode: chatDisplayMode })
+    }
+  }
+
+  // Staging (#360 §4.4): expanded, cell-mounted sequences mount the rest
+  // of their window target at most +20 member bubbles per frame.
+  useEffect(() => {
+    if (seqState.mode !== "ultra") return
+    const pending = [...seqState.sequences.entries()].filter(
+      ([key, entry]) =>
+        entry.expanded &&
+        seqState.mountedCells.has(key) &&
+        entry.mountedCount < Math.min(entry.targetWindowCount, entry.total),
+    )
+    if (pending.length === 0) return
+    const raf = requestAnimationFrame(() => {
+      for (const [key] of pending) dispatchSeq({ type: "stagingTick", key })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [seqState])
+
+  // Stable metrics source for VirtualizedList (#262): prefix-sum offsets
+  // over the id-keyed height cache, snapshotted per render pass. Measured
+  // frames still win inside the list for mounted cells; this table makes
+  // unmounted and index-shifted cells deterministic instead of estimate-
+  // and jitter-driven, so the window update bails instead of nesting.
+  const layoutIds = useMemo(() => displayData.map((row) => row.key), [displayData])
+  // Per-row content-derived height estimates for unmeasured rows
+  // (#331): a capped huge bubble estimated at the constant fallback
+  // jumps the content size by its full height on first measurement.
+  // Sequence estimates (#360 §6) use the anchor-end target subset, not
+  // mounted count, so staging never shifts offsets.
+  const rowEstimates = useMemo(
+    () =>
+      new Map(
+        displayData.map((row) => {
+          if (row.kind === "message") {
+            return [row.key, estimateMessageRowHeightPx(row.row.message, row.row.parts)] as const
+          }
+          const entry = seqState.sequences.get(row.key)
+          const target = entry ? Math.min(entry.targetWindowCount, row.members.length) : 0
+          const subset =
+            entry?.windowAnchor === "tail" ? row.members.slice(row.members.length - target) : row.members.slice(0, target)
+          return [
+            row.key,
+            estimateSequenceRowHeightPx({
+              expanded: !!entry?.expanded,
+              hasSubline: row.summary.hasSubline,
+              fontScale,
+              memberEstimates: subset.map((member) => estimateMessageRowHeightPx(member.message, member.parts)),
+              eventualShowMore: !!entry && entry.targetWindowCount < entry.total,
+            }),
+          ] as const
+        }),
+      ),
+    [displayData, seqState.sequences, fontScale],
+  )
+  // Measured heights key by display-row key + content-addressed version
+  // for sequences (#360 §6); plain rows keep their msg: key.
+  const heightKeyByDisplay = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const row of displayData) {
+      if (row.kind === "message") {
+        map.set(row.key, row.key)
+        continue
+      }
+      const entry = seqState.sequences.get(row.key)
+      const mounted = mountedSequenceMembers(row.members, entry)
+      map.set(
+        row.key,
+        `${row.key}|${sequenceHeightVersion({
+          expanded: !!entry?.expanded,
+          mountedMemberIds: mounted.map((member) => member.message.id),
+          eventualShowMore: !!entry && entry.targetWindowCount < entry.total,
+          hasSubline: row.summary.hasSubline,
+          memberSignatures,
+          fontScale,
+          width: windowWidth,
+        })}`,
+      )
+    }
+    return map
+  }, [displayData, seqState.sequences, memberSignatures, fontScale, windowWidth])
+  const heightKeyRef = useRef(heightKeyByDisplay)
+  heightKeyRef.current = heightKeyByDisplay
+  const layoutTable = useMemo(() => {
+    const heights = new Map<string, number>()
+    for (const [displayKey, heightKey] of heightKeyByDisplay) {
+      const height = heightCache.get(heightKey)
+      if (height !== undefined) heights.set(displayKey, height)
+    }
+    return buildLayoutTable(layoutIds, heights, MESSAGE_LIST_TOP_PADDING, undefined, rowEstimates)
+  }, [layoutIds, layoutVersion, heightCache, rowEstimates, heightKeyByDisplay])
+  // Orphan measured-height entries are pruned when their key/version
+  // ceases to exist (#360 §6).
+  useLayoutEffect(() => {
+    const live = new Set(heightKeyByDisplay.values())
+    for (const key of heightCache.keys()) {
+      if (!live.has(key)) heightCache.delete(key)
+    }
+    const liveMembers = new Set(displayData.flatMap((row) => displayMemberIds(row).map(messageRowKey)))
+    for (const key of memberHeightCache.keys()) {
+      if (!liveMembers.has(key.split("|")[0])) memberHeightCache.delete(key)
+    }
+    const liveSequences = new Set(
+      displayData.filter((row) => row.kind === "sequence").map((row) => row.key),
+    )
+    for (const key of headerHeightCache.keys()) {
+      if (!liveSequences.has(key)) headerHeightCache.delete(key)
+    }
+  }, [heightKeyByDisplay, heightCache, displayData, memberHeightCache, headerHeightCache])
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<Display> | null | undefined, index: number) => layoutForIndex(layoutTable, index),
+    [layoutTable],
+  )
+
+  // Insert-jump compensation replacing maintainVisibleContentPosition
+  // (#262 round 2, see the module note above): when the metrics table
+  // moves the anchor row's offset — a turn inserted at index 0, the
+  // streaming cell growing, a deletion — a reader scrolled up into
+  // history keeps their place by shifting the scroll offset by exactly
+  // that delta. The anchor is the row at the viewport's newest edge,
+  // refreshed on every scroll event. Compensation is skipped while
+  // following at the bottom (auto-follow owns the offset there) and
+  // while a seek is in flight (the seek re-derives its destination
+  // from measured frames). The scroll event it produces lands on
+  // ref-guarded handlers and cannot rebuild the table, so it cannot
+  // cycle; anchor identity dispatch is change-guarded the same way.
+  const layoutRef = useRef<AnchorSnapshot | null>(null)
+  const anchorRef = useRef<{ id: string; memberId: string | null; offset: number } | null>(null)
+  // Reducer anchor/nav identity dispatch guards (#360 §4.4): dispatch
+  // anchorUpdate/navUpdate only when the recorded member/row changes,
+  // never per scroll frame.
+  const lastAnchorDispatchRef = useRef("")
+  const lastNavDispatchRef = useRef("")
+  const messageIdsOldestFirst = useMemo(
+    () => [...messageData].reverse().map((row) => row.message.id),
+    [messageData],
+  )
+  const messageIdsRef = useRef<string[]>([])
+  messageIdsRef.current = messageIdsOldestFirst
+  const dispatchAnchorIdentity = useCallback((memberId: string, rowKey: string) => {
+    const guard = `${rowKey}|${memberId}`
+    if (lastAnchorDispatchRef.current === guard) return
+    lastAnchorDispatchRef.current = guard
+    dispatchSeq({
+      type: "anchorUpdate",
+      memberId,
+      rowKey,
+      ...messageNeighbors(messageIdsRef.current, memberId),
+    })
+  }, [])
+  // Capture the scroll anchor from a layout snapshot: row at the
+  // viewport's newest edge; inside an expanded sequence, the mounted
+  // member at the reference offset (header/show-more area -> oldest
+  // mounted, §6); collapsed sequence -> oldest member; plain bubble
+  // -> itself. Records member identity in the reducer too.
+  const captureAnchor = useCallback(
+    (snapshot: AnchorSnapshot, scrollOffset: number) => {
+      const index = indexAtOffset(snapshot.table, scrollOffset)
+      const row = snapshot.display[index]
+      if (!row || snapshot.ids[index] !== row.key) return
+      const cell = anchorCellForRow(
+        row,
+        snapshot.sequences.get(row.key),
+        snapshot.memberHeights,
+        snapshot.headerHeights,
+        snapshot.memberSignatures,
+        snapshot.fontScale,
+      )
+      let memberId = displayMemberIds(row)[0]
+      if (cell) {
+        const intraOffset = snapshot.table.lengths[index] - (scrollOffset - snapshot.table.offsets[index])
+        memberId = anchoredMemberAtIntraOffset(cell, intraOffset) ?? memberId
+      }
+      anchorRef.current = {
+        id: row.key,
+        memberId,
+        offset:
+          snapshot.table.offsets[index] +
+          anchorWithinRow(
+            snapshot.table.lengths[index],
+            cell ? sequenceMemberTopOffset(cell, memberId) : null,
+          ),
+      }
+      dispatchAnchorIdentity(memberId, row.key)
+    },
+    [dispatchAnchorIdentity],
+  )
+  // Anchor/nav identity across formation and mode changes (#360 §6):
+  // nav target/anchor remap by member identity before nav sync reads
+  // them. The scroll anchor is NOT remapped here — compensation below
+  // carries its prev-key -> next-key pair, or the delta is null on
+  // every cross-kind transition (AC8).
+  const prevDisplayRef = useRef<Display[]>(EMPTY_DISPLAY)
+  useLayoutEffect(() => {
+    const prev = prevDisplayRef.current
+    prevDisplayRef.current = displayData
+    if (prev === displayData || prev.length === 0) return
+    const remap = (key: string | undefined) =>
+      key ? (mapDisplayRowKey(prev, displayData, key) ?? key) : key
+    if (nav.target) nav.target = remap(nav.target)
+    if (nav.anchor) nav.anchor = { ...nav.anchor, id: remap(nav.anchor.id)! }
+  }, [displayData, nav])
+  useLayoutEffect(() => {
+    const prev = layoutRef.current
+    const snapshot: AnchorSnapshot = {
+      ids: layoutIds,
+      table: layoutTable,
+      display: displayData,
+      sequences: seqState.sequences,
+      memberHeights: new Map(memberHeightCache),
+      headerHeights: new Map(headerHeightCache),
+      memberSignatures,
+      fontScale,
+    }
+    layoutRef.current = snapshot
+    if (!prev || !anchorRef.current) return
+    if (nav.target) return
+    if (isAtBottom(scrollOffsetRef.current)) return
+    // Never fight an active user scroll: measurement refinements
+    // (estimate -> actual) of rows above the anchor shrink the
+    // anchor's table offset on every fast-scroll batch, and
+    // compensating each batch pulls the offset back by the swipe's
+    // own progress — the list freezes short of the older edge
+    // (hp5/hp7b, run 47991072663: offset pinned 6021px from the end
+    // for 30 min under continuous swipes). While the user is
+    // scrolling the native offset is user-owned; re-anchor at the
+    // current offset so the next stationary compensation (insertion
+    // / streaming growth) measures from here.
+    if (Date.now() - lastUserScrollAtRef.current < 600) {
+      captureAnchor(snapshot, scrollOffsetRef.current)
+      return
+    }
+    // Anchor compensation (AC8): follow the anchored member from its
+    // previous display row to its containing next row, carrying the
+    // prev-key -> next-key pair plus intra-cell member offsets (tail
+    // show-more / live-append slide move the member inside the cell).
+    // Whenever either side is a sequence the within-row reference
+    // applies on every rebuild — same-key length growth below the
+    // member (staging settle, live append, show-more, estimate ->
+    // measured) moves the reference by the growth even though key and
+    // intra-cell top are unchanged. Plain -> plain keeps the #262
+    // row-offset delta. Reference falls back to the row top edge when
+    // the member is not mounted on a side (collapsed, slid out, not
+    // yet staged). Pair construction: anchorReferencePair.
+    const prevRow = prev.display.find((row) => row.key === anchorRef.current!.id)
+    const memberId =
+      anchorRef.current.memberId ?? (prevRow ? displayMemberIds(prevRow)[0] : null)
+    const sameRow = displayData.find((row) => row.key === prevRow?.key)
+    const nextRow =
+      (memberId && sameRow && displayMemberIds(sameRow).includes(memberId)
+        ? sameRow
+        : memberId
+          ? displayData.find((row) => displayMemberIds(row).includes(memberId))
+          : undefined) ??
+      displayData.find(
+        (row) => row.key === mapDisplayRowKey(prev.display, displayData, anchorRef.current!.id),
+      )
+    if (!prevRow || !nextRow || !memberId) {
+      captureAnchor(snapshot, scrollOffsetRef.current)
+      return
+    }
+    const prevIndex = prev.ids.indexOf(prevRow.key)
+    const nextIndex = layoutIds.indexOf(nextRow.key)
+    if (prevIndex < 0 || nextIndex < 0) {
+      captureAnchor(snapshot, scrollOffsetRef.current)
+      return
+    }
+    const prevCell = anchorCellForRow(
+      prevRow,
+      prev.sequences.get(prevRow.key),
+      prev.memberHeights,
+      prev.headerHeights,
+      prev.memberSignatures,
+      prev.fontScale,
+    )
+    const nextCell = anchorCellForRow(
+      nextRow,
+      seqState.sequences.get(nextRow.key),
+      memberHeightCache,
+      headerHeightCache,
+      memberSignatures,
+      fontScale,
+    )
+    const prevIntra = prevCell ? sequenceMemberTopOffset(prevCell, memberId) : null
+    const nextIntra = nextCell ? sequenceMemberTopOffset(nextCell, memberId) : null
+    const pair = anchorReferencePair(
+      {
+        rowKey: prevRow.key,
+        kind: prevRow.kind,
+        rowLength: prev.table.lengths[prevIndex],
+        intraTop: prevIntra,
+      },
+      {
+        rowKey: nextRow.key,
+        kind: nextRow.kind,
+        rowLength: layoutTable.lengths[nextIndex],
+        intraTop: nextIntra,
+      },
+    )
+    const delta = anchorReferenceDelta(prev.ids, prev.table, layoutIds, layoutTable, pair.prev, pair.next)
+    if (delta === null) {
+      captureAnchor(snapshot, scrollOffsetRef.current)
+      return
+    }
+    // Identity migrates even when no pixel shift is needed.
+    anchorRef.current = {
+      id: nextRow.key,
+      memberId,
+      offset: layoutTable.offsets[nextIndex] + pair.next.withinRow,
+    }
+    dispatchAnchorIdentity(memberId, nextRow.key)
+    if (Math.abs(delta) <= 0.5) return
+    const nextOffset = Math.max(0, scrollOffsetRef.current + delta)
+    // nav.expected makes observe() accept this programmatic offset and
+    // ignore stale scroll callbacks queued before it.
+    nav.expected = nextOffset
+    scrollOffsetRef.current = nextOffset
+    if (nav.anchor && nav.anchor.id === nextRow.key) {
+      nav.anchor = { ...nav.anchor, offset: nextOffset }
+    }
+    flatListRef.current?.scrollToOffset({ offset: nextOffset, animated: false })
+  }, [
+    layoutTable,
+    layoutIds,
+    displayData,
+    seqState.sequences,
+    memberSignatures,
+    fontScale,
+    memberHeightCache,
+    headerHeightCache,
+    captureAnchor,
+    dispatchAnchorIdentity,
+    nav,
+  ])
 
   // Navigable set (#214 AF-3): user + assistant messages with visible
   // content. The SDK types roles as "user" | "assistant" only, and
@@ -265,47 +940,103 @@ export default function SessionScreen() {
   // banners, status and prompts all live outside the FlatList. The filter
   // stays as the explicit predicate so a future role can't silently join
   // the navigation set.
+  // Display-row keys (#360 §6): a sequence is one navigable stop.
   const navigableIds = useMemo(
     () =>
-      messageData
-        .filter((item) => item.message.role === "user" || item.message.role === "assistant")
-        .map((item) => item.message.id),
-    [messageData],
+      displayData
+        .filter(
+          (item) =>
+            item.kind === "sequence" || item.row.message.role === "user" || item.row.message.role === "assistant",
+        )
+        .map((item) => item.key),
+    [displayData],
   )
-  nav.sync(navigableIds)
+  // Sync the navigation model in a layout effect, never during render
+  // (#262 round 2): render-phase mutation of the object scroll/layout
+  // handlers read made current() order-dependent within a commit.
+  // Layout effects run before paint and before the passive effects
+  // below that read nav.current(), so no reader sees a stale id set.
+  useLayoutEffect(() => {
+    nav.sync(navigableIds)
+  }, [navigableIds, nav])
+  // Nav identity into the reducer (#360 §4.4): navUpdate on scroll/nav
+  // current-row change (guarded), so mode re-entry and membership
+  // reconciliation consume a real nav record, member identity retained.
+  useEffect(() => {
+    if (currentNavIndex < 0) return
+    const rowKey = navigableIds[currentNavIndex]
+    const row = rowKey ? displayData.find((item) => item.key === rowKey) : undefined
+    if (!row) return
+    const memberId = displayMemberIds(row)[0]
+    const guard = `${row.key}|${memberId}`
+    if (lastNavDispatchRef.current === guard) return
+    lastNavDispatchRef.current = guard
+    dispatchSeq({
+      type: "navUpdate",
+      memberId,
+      rowKey: row.key,
+      ...messageNeighbors(messageIdsRef.current, memberId),
+    })
+  }, [currentNavIndex, navigableIds, displayData])
 
+  // Scroll-event-driven seek (#262 round 2): each attempt is driven by
+  // an event that can actually change the outcome — the target's frame
+  // landing (scheduleSeek from cell onLayout), a scroll event (the
+  // list moved; handleScroll re-drives), or a metrics-table rebuild
+  // (the effect below). The old 100ms polling timer phase-locked with
+  // the 100ms scroll throttle and kept the window fill active across
+  // token/turn boundaries. Attempts stay capped inside nav.seek.
   const seekMessage = useCallback(() => {
-    if (navRetry.current) clearTimeout(navRetry.current)
-    if (flatListRef.current && nav.seek(flatListRef.current, navAttempts.current++)) {
-      navRetry.current = setTimeout(seekMessage, 100)
-    }
+    if (flatListRef.current) nav.seek(flatListRef.current, navAttempts.current++)
   }, [nav])
+
+  // Seek execution deferred out of cell onLayout (#262): a scroll issued
+  // synchronously inside the layout callback re-enters VirtualizedList's
+  // window update mid-commit. Layout callbacks only record the frame and
+  // schedule; the seek runs coalesced after the layout commit. Taps call
+  // seekMessage directly — discrete events, not layout callbacks.
+  const scheduleSeek = useCallback(() => {
+    if (seekRaf.current != null) return
+    seekRaf.current = requestAnimationFrame(() => {
+      seekRaf.current = null
+      seekMessage()
+    })
+  }, [seekMessage])
+
+  // A metrics-table rebuild can move the seek destination (estimate →
+  // measured) without a scroll or layout event for the target cell:
+  // re-drive a pending seek from the table change itself.
+  useEffect(() => {
+    if (nav.target) scheduleSeek()
+  }, [layoutTable, nav, scheduleSeek])
 
   // Cell renderer that records each row's measured frame for navigation.
   // Frames arrive via onLayout as rows mount or resize (streaming growth)
   // and are dropped when a row unmounts; a pending seek resumes as soon as
   // its target's frame lands (see seekMessage above).
   const MessageCell = useCallback(
-    (props: CellRendererProps<(typeof messageData)[number]>) => {
-      const key = props.item.message.id
+    (props: CellRendererProps<Display>) => {
+      const displayKey = props.item.key
       const { onLayout, ...cell } = props
       useEffect(() => () => {
-        nav.frames.delete(key)
-      }, [key, nav])
+        nav.frames.delete(displayKey)
+      }, [displayKey, nav])
       return (
         <View
           {...cell}
           onLayout={(event) => {
-            nav.frames.set(key, event.nativeEvent.layout)
+            nav.frames.set(displayKey, event.nativeEvent.layout)
+            // Heights key by display key + sequence height version (#360 §6).
+            recordHeight(heightKeyRef.current.get(displayKey) ?? displayKey, event.nativeEvent.layout.height)
             onLayout?.(event)
-            if (nav.target === key) seekMessage()
+            if (nav.target === displayKey) scheduleSeek()
           }}
         >
           {props.children}
         </View>
       )
     },
-    [nav, seekMessage],
+    [nav, recordHeight, scheduleSeek],
   )
 
   // New session: drop any in-flight seek, target and anchor — the frames
@@ -314,11 +1045,29 @@ export default function SessionScreen() {
     nav.manual()
     nav.frames.clear()
     pendingNavLoad.current = false
+    currentNavIndexRef.current = -1
     setCurrentNavIndex(-1)
+    anchorRef.current = null
+    layoutRef.current = null
+    // Heights and row wrappers belong to the previous transcript; temp-
+    // ids can collide across sessions, so neither cache carries over.
+    rowCache.clear()
+    heightCache.clear()
+    memberHeightCache.clear()
+    headerHeightCache.clear()
+    lastAnchorDispatchRef.current = ""
+    lastNavDispatchRef.current = ""
+    sequenceCache.clear()
+    setMemberSignatures({})
+    setLayoutVersion((v) => v + 1)
     return () => {
-      if (navRetry.current) clearTimeout(navRetry.current)
+      cancelScheduledSeek()
+      if (layoutRaf.current != null) {
+        cancelAnimationFrame(layoutRaf.current)
+        layoutRaf.current = null
+      }
     }
-  }, [id, nav])
+  }, [id, nav, rowCache, heightCache, sequenceCache, cancelScheduledSeek])
 
   // Tracks the latest composer text without pulling `input` into startEditFlow's
   // deps — kept as a plain ref assignment (not state) so the callback stays
@@ -328,7 +1077,12 @@ export default function SessionScreen() {
 
   const applyRevertResult = useCallback((result: Awaited<ReturnType<typeof revertToMessage>>) => {
     if (!result.ok) {
-      if (result.reason === "unsupported") {
+      if (result.reason === "too-large") {
+        // Byte-bound guard (#331 §2.6): the server-side revert stands,
+        // but the composer is left untouched — prefilling a truncated
+        // prefix would silently lose the unloaded content on resend.
+        Alert.alert(t("session.alerts.editFailedTitle"), t("session.revertTooLarge"))
+      } else if (result.reason === "unsupported") {
         Alert.alert(t("session.alerts.notSupportedTitle"), t("session.alerts.notSupportedMessage"))
       } else if (result.reason === "auth") {
         Alert.alert(t("session.alerts.revertAuthFailedTitle"), t("session.alerts.revertAuthFailedMessage"))
@@ -356,16 +1110,26 @@ export default function SessionScreen() {
   // just text parts. Stable so MessageBubble's memo comparator can bail early.
   const openSelectTextSheet = useCallback(
     (messageID: string) => {
-      const messageParts = useSessions.getState().parts[messageID] || []
+      const state = useSessions.getState()
+      const messageParts = state.parts[messageID] || []
       setTextSheet(
-        messagePartsToSelectableText(messageParts, {
-          thinking: t("session.sheet.thinking"),
-          tool: t("session.sheet.tool"),
-          input: t("session.sheet.input"),
-          result: t("session.sheet.result"),
-          error: t("session.sheet.error"),
-          file: t("session.sheet.file"),
-        }),
+        messagePartsToSelectableText(
+          messageParts,
+          {
+            thinking: t("session.sheet.thinking"),
+            tool: t("session.sheet.tool"),
+            input: t("session.sheet.input"),
+            result: t("session.sheet.result"),
+            error: t("session.sheet.error"),
+            file: t("session.sheet.file"),
+            truncated: (size) => t("session.partTruncatedCopy", { size }),
+            stub: (size) => t("session.partStub", { size }),
+            fileTooLarge: (size) => t("session.imageTooLarge", { size }),
+            partsDropped: (count) => t("session.partsDropped", { count }),
+            sheetTruncated: t("session.sheetTruncated"),
+          },
+          state.droppedParts[messageID] ?? 0,
+        ),
       )
     },
     [t],
@@ -411,21 +1175,20 @@ export default function SessionScreen() {
       // the old position (see the "Latest resets" regression in
       // message-navigation.test.ts).
       nav.manual(0)
-      if (navRetry.current) clearTimeout(navRetry.current)
+      cancelScheduledSeek()
       flatListRef.current?.scrollToOffset({ offset: 0, animated })
     },
-    [nav],
+    [nav, cancelScheduledSeek],
   )
 
   // Follow new content (issue #155: "Message cannot be scrolled automatically").
   //
   // scrollToBottom() was previously only wired to the manual scroll button, so
-  // nothing followed an arriving or streaming message. Compounding that,
-  // maintainVisibleContentPosition (below) deliberately holds visible items
-  // still when the data changes — and since new messages are inserted at index
-  // 0 of this inverted list, that setting parks new content just outside the
-  // viewport. That prop is worth keeping (it stops the jump when older pages
-  // load), so instead scroll explicitly.
+  // nothing followed an arriving or streaming message. New messages are
+  // inserted at index 0 of this inverted list, so without an explicit
+  // scroll they would park just outside the viewport; the anchor
+  // compensation above holds a scrolled-up reader's place instead, and
+  // this effect follows only a reader already at the bottom.
   //
   // Only when the user is already at the bottom: someone who scrolled up to
   // read history must not be yanked back down mid-sentence. See
@@ -441,9 +1204,16 @@ export default function SessionScreen() {
       offsetY: scrollOffsetRef.current,
       previousSignature: prevSignatureRef.current,
       currentSignature: contentSignature,
+      // #262 round 2: the offset ref is throttle-stale for up to 100ms
+      // after a drag starts; suppress follow briefly so a token landing
+      // in that window cannot yank the list on a stale reading.
+      dragSuppressed: Date.now() - lastDragAtRef.current < 150,
     })
     prevSignatureRef.current = contentSignature
-    if (auto) scrollToBottom(true)
+    // Non-animated follow (#262): an animated scroll per streamed token
+    // emits a scroll-event stream that keeps re-entering the list's
+    // window update. The explicit Latest tap keeps its animation.
+    if (auto) scrollToBottom(false)
   }, [contentSignature, scrollToBottom])
 
   // Re-select on every focus, not just mount. currentSession/messages/
@@ -456,6 +1226,9 @@ export default function SessionScreen() {
   useFocusEffect(
     useCallback(() => {
       if (!id) return
+      // Refresh the agent/model catalog for this session's project so a stale
+      // agent from another project can't be sent (and error) here.
+      useCatalog.getState().load(directory)
       selectSession(id, directory).then(() => {
         // Re-fetch pending permissions/questions from the server to recover from
         // missed SSE events or failed optimistic removals
@@ -611,6 +1384,93 @@ export default function SessionScreen() {
   }, [])
 
   // --- Send ---
+  // Session actions (export / search / compare): the export renders through
+  // the same bounded renderer as the selection sheet; compare fans one
+  // prompt out to sibling sessions per extra model (see compare-run.ts) so
+  // the live transcript is never interleaved.
+  const handleExportSession = useCallback(
+    async (format: "markdown" | "json") => {
+      if (!currentSession) return
+      const bundle = { session: currentSession, messages: messages ?? [], parts: parts ?? {}, droppedParts: droppedParts ?? {} }
+      const text = format === "markdown" ? sessionToMarkdown(bundle) : sessionToJSON(bundle)
+      try {
+        await Clipboard.setStringAsync(text)
+      } catch {
+        // clipboard optional — share sheet below is the primary path
+      }
+      try {
+        await Share.share({ title: currentSession.title || currentSession.id, message: text })
+      } catch (shareErr) {
+        console.error("Session export share failed:", shareErr)
+      }
+    },
+    [currentSession, messages, parts, droppedParts],
+  )
+
+  const handleJumpToMessage = useCallback(
+    (messageID: string) => {
+      setShowActions(false)
+      nav.target = messageID
+      navAttempts.current = 0
+      // seek() runs from the existing scroll effect when nav.target changes;
+      // nudge it directly so the tap responds even if already settled.
+      if (flatListRef.current) nav.seek(flatListRef.current, 0)
+      dispatchNavIndex()
+    },
+    [nav, dispatchNavIndex],
+  )
+
+  const handleCompare = useCallback(async () => {
+    const promptText = input.trim()
+    if (!promptText || !sessionClient || !currentSession) return
+    const requested = providers.flatMap((p) => p.models.map((m) => ({ providerID: p.id, modelID: m.id })))
+    const targets = planCompareTargets(requested, model)
+    if (targets.length === 0) {
+      Alert.alert(t("session.actions.compareTitle"), t("session.actions.compareNone"))
+      return
+    }
+    setShowActions(false)
+    setCompareRunning(true)
+    setCompareResults([])
+    try {
+      const results = await runCompare(
+        {
+          createSession: (title) => sessionClient.session.create({ title, directory: currentSession.directory }),
+          prompt: (sessionID, req) =>
+            sessionClient.session.prompt(sessionID, {
+              parts: [{ type: "text", text: req.text }],
+              model: req.model,
+              agent: req.agent,
+            }),
+          waitForAnswer: async (sessionID) => {
+            const deadline = Date.now() + 120_000
+            while (Date.now() < deadline) {
+              const page = await sessionClient.session.messagesPage(sessionID, { limit: 25 })
+              const hasAssistant = page.messages.some((m) => m.info.role === "assistant")
+              if (hasAssistant) {
+                const partsMap: Record<string, Part[]> = {}
+                for (const m of page.messages) partsMap[m.info.id] = m.parts ?? []
+                return { messages: page.messages.map((m) => m.info), parts: partsMap }
+              }
+              await new Promise((r) => setTimeout(r, 2000))
+            }
+            throw new Error("timeout waiting for compare answer")
+          },
+          agent: agent || undefined,
+        },
+        targets,
+        promptText,
+        `${currentSession.title || "Session"} · compare`,
+      )
+      setCompareResults(results)
+    } catch (compareErr) {
+      console.error("Compare failed:", compareErr)
+      Alert.alert(t("session.actions.compareTitle"), t("session.alerts.sendFailedMessage"))
+    } finally {
+      setCompareRunning(false)
+    }
+  }, [input, sessionClient, currentSession, providers, model, agent, t])
+
   const handleSend = async () => {
     if (!input.trim() && attachments.length === 0) return
     const authenticated = await authenticateForMessage()
@@ -655,26 +1515,98 @@ export default function SessionScreen() {
     }
   }
 
-  // In inverted mode, offset 0 = bottom (newest message). Track the live
-  // offset in a ref as well as state: the auto-scroll effect above needs the
-  // current position without taking `offsetY` as a dependency, which would
-  // re-run it on every scroll frame.
-  const scrollOffsetRef = useRef(0)
+  // Debounce: onEndReached can fire multiple times during a single scroll gesture
+  const loadingTriggered = useRef(false)
+  const handleLoadMore = useCallback(() => {
+    nearEndRef.current = true
+    if (hasMore && !loadingMore && !loadingTriggered.current) {
+      loadingTriggered.current = true
+      loadOlderMessages()
+    }
+  }, [hasMore, loadingMore, loadOlderMessages])
+
+  // Reset trigger when loading finishes
+  useEffect(() => {
+    if (!loadingMore) loadingTriggered.current = false
+  }, [loadingMore])
+
+  // In inverted mode, offset 0 = bottom (newest message). The live
+  // offset lives in scrollOffsetRef (declared with the nav refs above):
+  // the auto-scroll effect needs the current position without taking
+  // `offsetY` as a dependency, which would re-run it on every scroll
+  // frame.
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const { contentOffset, layoutMeasurement } = event.nativeEvent
+      const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent
       scrollOffsetRef.current = contentOffset.y
+      contentSizeRef.current = contentSize.height
+      viewportHeightRef.current = layoutMeasurement.height
+      distToEndRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height
+      // End engagement for the load-older chain, wide hysteresis:
+      // engage within 2 viewports of the end, disengage only beyond
+      // 12 viewports. A prepend grows the distance-to-end by its own
+      // height (~4 viewports per page) with no native compensation in
+      // an inverted list; the old 0.5/4 bands dropped the engagement
+      // on that growth and the chain stalled with hasMore=true
+      // (hp5/hp7b, runs 47888885355 + 47934540362: viewport parked
+      // ~3.5 viewports from the end, zero fetches for 30 min). The
+      // 24-viewport disengage keeps the latch across prepends while
+      // still releasing a reader who scrolls back to newer content.
+      const distToEnd = contentSize.height - contentOffset.y - layoutMeasurement.height
+      if (distToEnd < layoutMeasurement.height * 2) {
+        nearEndRef.current = true
+        // Scroll-driven load trigger: VirtualizedList fires
+        // onEndReached once per content length, and a prepend can
+        // consume that one firing while a load is still in flight
+        // (guard-blocked) or before engagement re-arms — after
+        // which no further scroll event re-fires it and paging
+        // stalls at the parked edge. Triggering from the scroll
+        // stream itself (same guards) makes re-engagement by
+        // scrolling sufficient to resume paging.
+        handleLoadMore()
+      } else if (distToEnd > layoutMeasurement.height * 24) nearEndRef.current = false
+      if (
+        edgeIntentRef.current &&
+        !edgeIntentNext(
+          true,
+          false,
+          contentOffset.y,
+          edgeIntentAnchorRef.current,
+          layoutMeasurement.height,
+          true,
+        )
+      ) {
+        edgeIntentRef.current = false
+        edgeIntentStallRef.current = 0
+      }
+      if (nav.expected === undefined || Math.abs(nav.expected - contentOffset.y) > 1) {
+        lastUserScrollAtRef.current = Date.now()
+      }
       nav.observe(contentOffset.y, layoutMeasurement.height)
       // The strip and auto-follow share one threshold
       // (AT_BOTTOM_THRESHOLD_PX inside shouldShowScrollButton) — the strip
       // appears exactly when auto-follow stops, no drift between the two.
-      setShowScrollButton(shouldShowScrollButton(contentOffset.y))
-      setCurrentNavIndex((prev) => {
-        const next = nav.current()
-        return prev === next ? prev : next
-      })
+      // Ref-guarded (#262): dispatch only on an actual flip, so a scroll
+      // stream at a steady position never re-renders the screen.
+      const show = shouldShowScrollButton(contentOffset.y)
+      if (showScrollButtonRef.current !== show) {
+        showScrollButtonRef.current = show
+        setShowScrollButton(show)
+      }
+      // Ref-guarded (#262 round 2): dispatch only on an actual index
+      // change — the functional-updater shape rendered the screen (and
+      // re-ran the list window update) on every scroll event.
+      dispatchNavIndex()
+      // Anchor for insert-jump compensation: the row at the viewport's
+      // newest edge under the current metrics table.
+      const layout = layoutRef.current
+      if (layout) captureAnchor(layout, contentOffset.y)
+      // Scroll-event-driven seek (#262 round 2): the list moved, so a
+      // pending seek gets its next attempt from this event (coalesced
+      // through scheduleSeek's RAF), not from a polling timer.
+      if (nav.target) scheduleSeek()
     },
-    [nav],
+    [nav, dispatchNavIndex, scheduleSeek, handleLoadMore, captureAnchor],
   )
 
   const moveMessage = (direction: 1 | -1) => {
@@ -689,7 +1621,7 @@ export default function SessionScreen() {
     }
     if (nav.move(direction) === undefined) return
     navAttempts.current = 0
-    setCurrentNavIndex(nav.current())
+    dispatchNavIndex()
     seekMessage()
   }
 
@@ -702,33 +1634,310 @@ export default function SessionScreen() {
     pendingNavLoad.current = false
     if (nav.move(1) === undefined) return
     navAttempts.current = 0
-    setCurrentNavIndex(nav.current())
+    dispatchNavIndex()
     seekMessage()
-  }, [messageData, loadingMore, nav, seekMessage])
+  }, [messageData, loadingMore, nav, seekMessage, dispatchNavIndex])
 
   // Content changed (streaming append, batch landed, revert): re-derive the
   // current message from the same id, so the counter stays anchored while
-  // the list shifts underneath it.
+  // the list shifts underneath it. Ref-guarded (#262 round 2): the old
+  // functional updater dispatched a render per token even when the
+  // index was unchanged.
   useEffect(() => {
-    setCurrentNavIndex((prev) => {
-      const next = nav.current()
-      return prev === next ? prev : next
-    })
-  }, [messageData, nav])
+    dispatchNavIndex()
+  }, [messageData, dispatchNavIndex])
 
-  // Debounce: onEndReached can fire multiple times during a single scroll gesture
-  const loadingTriggered = useRef(false)
-  const handleLoadMore = useCallback(() => {
-    if (hasMore && !loadingMore && !loadingTriggered.current) {
-      loadingTriggered.current = true
+  // Load-older chaining (#331): onEndReached fires once per content
+  // length, and a prepend can leave the viewport parked at the end
+  // with no further scroll event to refire it (the list does not move
+  // when already at its edge), stalling history paging mid-way. While
+  // the reader stays near the end, chain the next page whenever a
+  // load actually grew the list; a failed load (no growth) does not
+  // rechain, and scrolling away from the end stops the chain. Nearness
+  // is read from live metrics as well as the engagement flag: the
+  // flag can be lost to a disengaging scroll sample during a prepend
+  // or fling (hp5/hp7b), while the metrics still show the reader at
+  // the edge.
+  const chainedCountRef = useRef(-1)
+  useEffect(() => {
+    if (!hasMore || loadingMore) return
+    const distToEnd = distToEndRef.current
+    // stableTicks=2 (the parked band): this effect only rechains on
+    // actual growth, and growth means the reader was at the edge when
+    // the load fired — post-prepend distance is the prepend height,
+    // which must not stall the chain (fallback window growth prepends
+    // ~6 viewports per step). Scrolling away grows the distance past
+    // the band and stops the chain.
+    const engaged =
+      nearEndRef.current ||
+      oldestViewableRef.current ||
+      loadOlderDistTrigger(distToEnd, viewportHeightRef.current, 2, scrollOffsetRef.current)
+    if (engaged) {
+      edgeIntentRef.current = true
+      edgeIntentAnchorRef.current = scrollOffsetRef.current
+      edgeIntentStallRef.current = 0
+    }
+    if (
+      !edgeIntentNext(
+        edgeIntentRef.current,
+        engaged,
+        scrollOffsetRef.current,
+        edgeIntentAnchorRef.current,
+        viewportHeightRef.current,
+        hasMore,
+      )
+    )
+      return
+    if (messageData.length === chainedCountRef.current) return
+    chainedCountRef.current = messageData.length
+    edgeIntentLengthRef.current = messageData.length
+    edgeIntentStallRef.current = 0
+    if (engaged) {
+      loadOlderMessages()
+      return
+    }
+    // Intent-only chaining is paced (#331 hp1, run 48114941906):
+    // firing the next fetch the instant a prepend lands overlaps
+    // its parse + retention pass with rendering the prepended
+    // cells, and the burst composition pushed native peak to
+    // 207.5 MiB (settled 171) vs 144.1 with traversal-paced
+    // chaining. A short settle delay keeps intent chaining
+    // (hp7b reaches exhaustion in ~160 steps) without stacking
+    // transients; intent is re-checked at fire time.
+    let timer: ReturnType<typeof setTimeout>
+    const attempt = () => {
+      if (
+        !edgeIntentNext(
+          edgeIntentRef.current,
+          false,
+          scrollOffsetRef.current,
+          edgeIntentAnchorRef.current,
+          viewportHeightRef.current,
+          true,
+        )
+      )
+        return
+      // Pause intent fetching while the reader is actively
+      // scrolling (#331 hp1, runs 48114941906/48142580329):
+      // intent prepends landing mid-fling stack parse +
+      // retention + layout-table rebuilds on top of traversal
+      // rendering (native peak 213 MiB vs 118-144 pre-intent).
+      // Fetch when the scroll settles; engaged-at-edge fires
+      // stay immediate.
+      if (Date.now() - lastUserScrollAtRef.current < 1000) {
+        timer = setTimeout(attempt, 800)
+        return
+      }
       loadOlderMessages()
     }
+    timer = setTimeout(attempt, 800)
+    return () => clearTimeout(timer)
+  }, [messageData.length, hasMore, loadingMore, loadOlderMessages])
+
+  useEffect(() => {
+    messageCountRef.current = displayData.length
+  }, [displayData.length])
+
+  // Parked-at-edge re-trigger: a discarded load (anchor moved under
+  // the flight) leaves the list length unchanged, so neither the
+  // chain effect nor onEndReached refires, and at the pinned edge no
+  // scroll events arrive to re-trigger either — paging would stall
+  // with older pages still on the server. Re-attempt periodically
+  // while the reader is engaged OR the live metrics place them at
+  // the edge (loadOlderDistTrigger, incl. parked-offset detection
+  // for a lost trailing scroll event); the store's single-flight +
+  // loading guards make redundant calls no-ops.
+  useEffect(() => {
+    if (!hasMore) return
+    const timer = setInterval(() => {
+      // No loadingMore guard here: the store single-flights healthy
+      // calls and its stuck-flight watchdog needs the call to arrive
+      // to abandon a wedged flight.
+      const offset = scrollOffsetRef.current
+      if (Math.abs(offset - parkedOffsetRef.current) <= 1) parkedTicksRef.current++
+      else {
+        parkedOffsetRef.current = offset
+        parkedTicksRef.current = 0
+      }
+      const distToEnd = distToEndRef.current
+      const engaged =
+        nearEndRef.current ||
+        oldestViewableRef.current ||
+        loadOlderDistTrigger(distToEnd, viewportHeightRef.current, parkedTicksRef.current, offset)
+      if (engaged) {
+        edgeIntentRef.current = true
+        edgeIntentAnchorRef.current = offset
+        edgeIntentStallRef.current = 0
+      }
+      // Intent retries stop when they stop producing growth (refused
+      // fallback estimate, wedged flight): two growth-free interval
+      // fires clear intent; the growth-keyed chain effect remains
+      // the primary driver while loads land.
+      if (edgeIntentRef.current && messageCountRef.current !== edgeIntentLengthRef.current) {
+        edgeIntentLengthRef.current = messageCountRef.current
+        edgeIntentStallRef.current = 0
+      }
+      const intentFire =
+        edgeIntentNext(
+          edgeIntentRef.current,
+          engaged,
+          offset,
+          edgeIntentAnchorRef.current,
+          viewportHeightRef.current,
+          true,
+        ) &&
+        edgeIntentStallRef.current < 2 &&
+        Date.now() - lastUserScrollAtRef.current >= 1000
+      const fire = engaged || intentFire
+      if (fire && !engaged) edgeIntentStallRef.current++
+      if (fire) {
+        loadOlderMessages()
+      }
+    }, 3000)
+    return () => clearInterval(timer)
   }, [hasMore, loadingMore, loadOlderMessages])
 
-  // Reset trigger when loading finishes
-  useEffect(() => {
-    if (!loadingMore) loadingTriggered.current = false
-  }, [loadingMore])
+  // Stable FlatList callbacks (#262): inline props change identity every
+  // render and re-run VirtualizedList's window update per streamed token.
+  const handleListLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      viewportHeightRef.current = event.nativeEvent.layout.height
+      nav.observe(nav.offset, event.nativeEvent.layout.height)
+    },
+    [nav],
+  )
+
+  const handleContentSizeChange = useCallback((_width: number, height: number) => {
+    contentSizeRef.current = height
+  }, [])
+
+  const handleScrollBeginDrag = useCallback(() => {
+    // The user took over: drop any pending seek/advance and re-anchor
+    // from the viewport from here on. lastDragAtRef suppresses
+    // auto-follow while the scroll-throttle window catches up (#262
+    // round 2).
+    lastDragAtRef.current = Date.now()
+    pendingNavLoad.current = false
+    nav.manual()
+    cancelScheduledSeek()
+  }, [nav, cancelScheduledSeek])
+
+  const handleScrollToIndexFailed = useCallback(
+    ({ index, averageItemLength }: { index: number; averageItemLength: number }) => {
+      // Estimated jump toward the target so its rows mount; the seek
+      // retry loop (seekMessage) settles on the real frame once the
+      // target renders. Retained for safety, but unreachable while
+      // getItemLayout is present: VirtualizedList only calls
+      // onScrollToIndexFailed when no getItemLayout is supplied.
+      flatListRef.current?.scrollToOffset({ offset: averageItemLength * index, animated: false })
+    },
+    [],
+  )
+
+  // Hydration actions (#331 §2.4): stable so MessageBubble's memo
+  // comparator bails on unchanged rows.
+  const loadFullPart = useCallback((messageID: string, partID: string) => {
+    void useSessions.getState().hydrateMessage(messageID, partID)
+  }, [])
+  const loadWholeMessage = useCallback((messageID: string) => {
+    void useSessions.getState().hydrateMessage(messageID)
+  }, [])
+
+  const renderBubble = useCallback(
+    (item: Row, inSequence: boolean) => (
+      <MessageBubble
+        message={item.message}
+        parts={item.parts}
+        isDark={isDark}
+        showTimestamp={showMessageTimestamps}
+        timestampLocale={timestampLocale}
+        onSelectText={openSelectTextSheet}
+        onEdit={startEditFlow}
+        droppedCount={droppedParts[item.message.id] ?? 0}
+        onLoadFull={loadFullPart}
+        onLoadPart={loadFullPart}
+        onLoadMessage={loadWholeMessage}
+        couldntLoad={couldntLoad}
+        // Ultra bubbles render with Messages Only semantics (#360 §4.4
+        // invariant): the screen never passes "ultra" into a bubble.
+        displayMode={chatDisplayMode === "ultra" ? "messages" : chatDisplayMode}
+        activityExpanded={expandedActivity.has(messageRowKey(item.message.id))}
+        onToggleActivity={toggleActivity}
+        onMemberSignature={inSequence ? onMemberSignature : undefined}
+      />
+    ),
+    [isDark, showMessageTimestamps, timestampLocale, openSelectTextSheet, startEditFlow, droppedParts, couldntLoad, loadFullPart, loadWholeMessage, chatDisplayMode, expandedActivity, toggleActivity, onMemberSignature],
+  )
+
+  const memberSignaturesRef = useRef(memberSignatures)
+  memberSignaturesRef.current = memberSignatures
+  const onSequenceHeaderLayout = useCallback(
+    (key: string, height: number) => {
+      recordMeasuredHeight(headerHeightCache, key, height)
+    },
+    [headerHeightCache],
+  )
+  const onSequenceMemberLayout = useCallback(
+    (messageId: string, height: number) => {
+      const key = messageRowKey(messageId)
+      recordMeasuredHeight(
+        memberHeightCache,
+        `${key}|${memberSignaturesRef.current[key] ?? "default"}`,
+        height,
+      )
+    },
+    [memberHeightCache],
+  )
+
+  const renderMessage = useCallback(
+    ({ item }: { item: Display }) => {
+      if (item.kind === "message") return renderBubble(item.row, false)
+      const entry = seqState.sequences.get(item.key)
+      const showMore = showMoreState(entry)
+      return (
+        <SequenceRow
+          rowKey={item.key}
+          summary={item.summary}
+          expanded={!!entry?.expanded}
+          mountedMembers={mountedSequenceMembers(item.members, entry)}
+          windowAnchor={entry?.windowAnchor ?? null}
+          showMoreVisible={showMore.visible}
+          showMoreRemaining={showMore.remaining}
+          isDark={isDark}
+          onToggle={toggleSequence}
+          onShowMore={showMoreSequence}
+          onCellMounted={sequenceCellMounted}
+          onCellUnmounted={sequenceCellUnmounted}
+          onHeaderLayout={onSequenceHeaderLayout}
+          onMemberLayout={onSequenceMemberLayout}
+          renderMember={(member) => renderBubble(member, true)}
+        />
+      )
+    },
+    [renderBubble, seqState.sequences, isDark, toggleSequence, showMoreSequence, sequenceCellMounted, sequenceCellUnmounted, onSequenceHeaderLayout, onSequenceMemberLayout],
+  )
+
+  // Stable footer element: identity changes only when the loading state
+  // or theme actually changes, not per streamed token.
+  const listFooter = useMemo(
+    () =>
+      loadingMore ? (
+        <View style={s.loadingMore}>
+          <ActivityIndicator size="small" color={isDark ? "#888888" : "#666666"} />
+          <Text style={[s.loadingMoreText, isDark && s.metaDark]}>{t("session.loadingOlder")}</Text>
+        </View>
+      ) : historyLimited ? (
+        // History-truncation surface (#331 §4): older rows were dropped
+        // by retention or the fallback refused — say so at the top of
+        // the transcript instead of silently ending history.
+        <View style={s.loadingMore}>
+          <Text testID="history-limited" style={[s.loadingMoreText, isDark && s.metaDark]}>
+            {t(historyLimited === "server-window" ? "session.historyLimitServer" : "session.historyLimitRows")}
+          </Text>
+        </View>
+      ) : null,
+    [loadingMore, historyLimited, isDark, t],
+  )
 
   // Detect reconnecting → stable transition for the "Connected ✓" flash.
   // reconnectAttempts and lastDisconnectAt reset in the same set() call, so we
@@ -856,42 +2065,225 @@ export default function SessionScreen() {
 
   // Session cost in the header (#293): cumulative $ spent so far, summed
   // from assistant messages — the same total SessionInfo shows, but visible
-  // without opening it. Null (renders nothing) until the first priced
-  // assistant message lands. A string dep, so the header only reconfigures
-  // when the displayed cost changes — not on every streamed token.
-  const costText = useMemo(() => sessionCostText(messages ?? []), [messages])
+  // without opening it. Null until the first priced assistant message
+  // lands (the header slot then renders an invisible placeholder, #325).
+  // A string dep, so the header only reconfigures when the displayed cost
+  // changes — not on every streamed token.
+  const costText = useMemo(() => sessionCostText(messages ?? [], currentSession?.cost), [messages, currentSession?.cost])
+
+  // Header gating (#325, Sentry OPENCODE-MOBILE-6): a native header-config
+  // update must never be pushed (a) for a different session than this
+  // route, (b) while this screen is not focused, or (c) inside the native
+  // push/pop transition window. Each setOptions runs react-native-screens'
+  // ScreenStackHeaderConfig.onUpdate sweep+re-add, whose unguarded
+  // toolbar.addView throws "child already has a parent" when it
+  // interleaves with Fabric insert/remove during a transition. Proven
+  // trigger (Stage 2, run 46856851756): the ungated effect fired at mount
+  // with the previous session's title/badge/cost (52 of 102 fires
+  // cross-session), then again ~0.5s later when the store resolved.
+  //
+  // Round 2 (Stage 6 FAIL, run 46884250114): round 1 gated on React state
+  // (headerFocused/headerSettled), but state lags the navigation events.
+  // The push transitionEnd settled the gate, Back started the pop, and the
+  // store-resolution effect fired setOptions into the pop window before
+  // blur->disarm state landed. The guards below are refs updated
+  // synchronously inside the navigation listeners, so they are already
+  // correct when any later effect runs: beforeRemove is emitted
+  // synchronously during the pop dispatch (before the state update), and
+  // transitionStart/blur update their refs in the same tick they fire.
+  // Applies are excluded during transitions in BOTH directions and while
+  // closing; dep changes landing mid-transition are deferred (latest deps
+  // kept in headerDepsRef) and applied on transitionEnd (non-closing) or
+  // by the bounded 600ms-from-focus fallback, which re-checks the refs at
+  // fire time so it can never apply into a pop. When an underlying screen
+  // regains focus after a pop, focus re-arms it and the pop's
+  // transitionEnd (closing=false for the appearing screen) applies its
+  // own re-selected header; a closing screen never applies again after
+  // beforeRemove.
+  const focusedRef = useRef(false)
+  const closingRef = useRef(false)
+  const transitioningRef = useRef(false)
+  const settledRef = useRef(false)
+  const headerDepsRef = useRef<{
+    sessionId: string | undefined
+    title: string | undefined
+    shortDir: string | null
+    costText: string | null
+    showInfo: boolean
+    isDark: boolean
+    t: typeof t
+  } | null>(null)
+
+  // Latest header deps, refreshed every commit before the apply effect
+  // below runs, so a deferred apply always uses the newest values.
+  useEffect(() => {
+    headerDepsRef.current = {
+      sessionId: currentSession?.id,
+      title: currentSession?.title,
+      shortDir,
+      costText,
+      showInfo,
+      isDark,
+      t,
+    }
+  })
 
   // Header options are set via effect, not inline <Stack.Screen>: this screen
   // re-renders on every streamed message, and inline options pushed a native
-  // header-config update each render — the trigger for the react-native-screens
-  // "child already has a parent" crash (Sentry OPENCODE-MOBILE-6/-7).
-  useEffect(() => {
+  // header-config update each render. The gates above keep that update out
+  // of the transition window and off other sessions' values (#325).
+  // headerRight keeps a constant child structure — directory badge, cost,
+  // and stats toggle are always mounted; absent values render an invisible
+  // placeholder (space-reserving, hidden from accessibility) so only text
+  // content changes across dep steps and Fabric never inserts/removes
+  // header children during a transition.
+  const applyHeader = useCallback(() => {
+    if (!focusedRef.current || closingRef.current || transitioningRef.current || !settledRef.current) return
+    const deps = headerDepsRef.current
+    if (!deps || deps.sessionId !== id) return
+    if (!navigation.isFocused()) return
     navigation.setOptions({
-      title: currentSession?.title || t("session.titleFallback"),
+      title: deps.title || deps.t("session.titleFallback"),
       headerRight: () => (
         <View style={s.headerRight}>
-          {shortDir && (
-            <View style={[s.dirBadge, isDark && s.dirBadgeDark]}>
-              <Ionicons name="folder-outline" size={14} color={isDark ? "#888888" : "#666666"} />
-              <Text style={[s.dirText, isDark && s.dirTextDark]}>{shortDir}</Text>
-            </View>
-          )}
-          {costText && (
-            <Text testID="session-cost" style={[s.costText, isDark && s.costTextDark]}>
-              {costText}
-            </Text>
-          )}
-          <TouchableOpacity onPress={() => setShowInfo((v) => !v)} hitSlop={8}>
+          <View
+            style={[s.dirBadge, deps.isDark && s.dirBadgeDark, !deps.shortDir && s.headerSlotHidden]}
+            accessibilityElementsHidden={!deps.shortDir}
+            importantForAccessibility={deps.shortDir ? "auto" : "no-hide-descendants"}
+          >
+            <Ionicons name="folder-outline" size={14} color={deps.isDark ? "#888888" : "#666666"} />
+            <Text style={[s.dirText, deps.isDark && s.dirTextDark]}>{deps.shortDir ?? " "}</Text>
+          </View>
+          <Text
+            testID="session-cost"
+            style={[s.costText, deps.isDark && s.costTextDark, !deps.costText && s.headerSlotHidden]}
+            accessibilityElementsHidden={!deps.costText}
+            importantForAccessibility={deps.costText ? "auto" : "no-hide-descendants"}
+          >
+            {deps.costText ?? " "}
+          </Text>
+          <TouchableOpacity testID="session-info-toggle" onPress={() => setShowInfo((v) => !v)} hitSlop={8}>
             <Ionicons
-              name={showInfo ? "stats-chart" : "stats-chart-outline"}
+              name={deps.showInfo ? "stats-chart" : "stats-chart-outline"}
               size={20}
-              color={showInfo ? "#3b82f6" : isDark ? "#888888" : "#666666"}
+              color={deps.showInfo ? "#3b82f6" : deps.isDark ? "#888888" : "#666666"}
             />
+          </TouchableOpacity>
+          {/* Always-mounted 4th header child (constant structure, #325):
+              absent values would render an invisible placeholder, but this
+              toggle is always available so it always renders its icon. */}
+          <TouchableOpacity
+            testID="session-actions-toggle"
+            onPress={() => setShowActions(true)}
+            hitSlop={8}
+            accessibilityLabel={deps.t("session.actions.title")}
+          >
+            <Ionicons name="ellipsis-horizontal-circle-outline" size={20} color={deps.isDark ? "#888888" : "#666666"} />
           </TouchableOpacity>
         </View>
       ),
     })
-  }, [navigation, currentSession?.title, shortDir, costText, showInfo, isDark, t])
+  }, [navigation, id])
+
+  // Synchronous navigation guards (#325 round 2). Registered once; every
+  // listener updates refs immediately, never state. transitionStart /
+  // transitionEnd payloads are { data: { closing } } in the installed
+  // native-stack types; the flat shape is handled defensively.
+  useEffect(() => {
+    let fallback: ReturnType<typeof setTimeout> | undefined
+    let fallbackRetries = 0
+    const clearFallback = () => {
+      if (fallback) clearTimeout(fallback)
+      fallback = undefined
+    }
+    const armFallback = () => {
+      clearFallback()
+      fallbackRetries = 0
+      const fire = () => {
+        fallback = undefined
+        // Re-check the refs at fire time: a fallback landing during a
+        // pop (closing) or after blur must not apply.
+        if (!focusedRef.current || closingRef.current) return
+        if (transitioningRef.current) {
+          // Still mid-transition past the bound: wait for transitionEnd,
+          // re-checking periodically in case the event never arrives.
+          fallbackRetries += 1
+          if (fallbackRetries <= 20) fallback = setTimeout(fire, 600)
+          return
+        }
+        settledRef.current = true
+        applyHeader()
+      }
+      fallback = setTimeout(fire, 600)
+    }
+    const closingOf = (e: { data?: { closing?: boolean }; closing?: boolean }) =>
+      (e.data?.closing ?? e.closing) === true
+    const onFocus = () => {
+      focusedRef.current = true
+      closingRef.current = false
+      settledRef.current = false
+      armFallback()
+    }
+    const onBlur = () => {
+      focusedRef.current = false
+      settledRef.current = false
+      clearFallback()
+    }
+    const onTransitionStart = (e: { data?: { closing?: boolean }; closing?: boolean }) => {
+      transitioningRef.current = true
+      closingRef.current = closingOf(e)
+      settledRef.current = false
+      if (closingRef.current) clearFallback()
+    }
+    const onTransitionEnd = (e: { data?: { closing?: boolean }; closing?: boolean }) => {
+      transitioningRef.current = false
+      if (closingOf(e)) {
+        // This screen disappeared: never apply again.
+        closingRef.current = true
+        settledRef.current = false
+        clearFallback()
+        return
+      }
+      closingRef.current = false
+      settledRef.current = true
+      clearFallback()
+      applyHeader()
+    }
+    const onBeforeRemove = () => {
+      closingRef.current = true
+      settledRef.current = false
+      clearFallback()
+    }
+    if (navigation.isFocused()) onFocus()
+    const unsubFocus = navigation.addListener("focus", onFocus)
+    const unsubBlur = navigation.addListener("blur", onBlur)
+    // expo-router's useNavigation typing lacks the native-stack event
+    // map, so subscribe through a narrow cast for these events.
+    const nav = navigation as unknown as {
+      addListener: (
+        event: "transitionStart" | "transitionEnd" | "beforeRemove",
+        listener: (e: { data?: { closing?: boolean }; closing?: boolean }) => void,
+      ) => () => void
+    }
+    const unsubStart = nav.addListener("transitionStart", onTransitionStart)
+    const unsubEnd = nav.addListener("transitionEnd", onTransitionEnd)
+    const unsubRemove = nav.addListener("beforeRemove", onBeforeRemove)
+    return () => {
+      clearFallback()
+      unsubFocus()
+      unsubBlur()
+      unsubStart()
+      unsubEnd()
+      unsubRemove()
+    }
+  }, [navigation, applyHeader])
+
+  // Dep changes while focused, settled, and not transitioning apply
+  // immediately; mid-transition or closing changes only refresh
+  // headerDepsRef (above) and apply on transitionEnd / fallback.
+  useEffect(() => {
+    applyHeader()
+  }, [applyHeader, currentSession?.id, currentSession?.title, shortDir, costText, showInfo, isDark, t])
 
   return (
     <>
@@ -927,21 +2319,78 @@ export default function SessionScreen() {
           }}
           onScrollToTop={() => {
             nav.manual()
-            if (navRetry.current) clearTimeout(navRetry.current)
+            cancelScheduledSeek()
             flatListRef.current?.scrollToEnd({ animated: true })
           }}
           onClose={() => setShowInfo(false)}
+          historyLimited={historyLimited}
         />
 
         {/* Full-screen selectable text (message action sheet -> "Select text") */}
         <MessageTextSheet visible={textSheet !== null} text={textSheet ?? ""} onClose={() => setTextSheet(null)} />
+
+        {/* Session actions: export / search / compare */}
+        <SessionActionsSheet
+          visible={showActions}
+          messages={messages ?? []}
+          parts={parts ?? {}}
+          actions={{
+            onExportMarkdown: () => void handleExportSession("markdown"),
+            onExportJSON: () => void handleExportSession("json"),
+            onCompare: () => void handleCompare(),
+          }}
+          onJumpToMessage={handleJumpToMessage}
+          onClose={() => setShowActions(false)}
+        />
+
+        {/* Compare results: one card per extra model, sibling-session answers */}
+        {(compareRunning || compareResults.length > 0) && (
+          <View style={[s.compareBar, isDark && s.compareBarDark]} testID="compare-results">
+            <View style={s.compareBarHeader}>
+              <Text style={[s.compareBarTitle, isDark && s.textWhite]}>{t("session.actions.compareTitle")}</Text>
+              {!!compareResults.length && (
+                <TouchableOpacity onPress={() => setCompareResults([])} hitSlop={8} testID="compare-dismiss">
+                  <Ionicons name="close" size={16} color={isDark ? "#ffffff" : "#111111"} />
+                </TouchableOpacity>
+              )}
+            </View>
+            {compareRunning && (
+              <View style={s.compareRunningRow}>
+                <ActivityIndicator size="small" />
+                <Text style={[s.compareMeta, isDark && s.metaDark]}>{t("session.actions.compareRunning")}</Text>
+              </View>
+            )}
+            {compareResults.map((r) => (
+              <View key={r.target.label} style={[s.compareCard, isDark && s.compareCardDark]}>
+                <Text style={[s.compareCardTitle, isDark && s.textWhite]} numberOfLines={1}>
+                  {boundForDisplay(`${r.target.model.providerID}/${r.target.model.modelID}`, 120)}
+                </Text>
+                <Text style={[s.compareMeta, isDark && s.metaDark]}>
+                  {r.status === "ok" ? `${Math.round(r.durationMs / 1000)}s` : r.error ?? "error"}
+                </Text>
+                {!!r.answerText && (
+                  <Text style={[s.compareAnswer, isDark && s.textWhite]} numberOfLines={6}>
+                    {boundForDisplay(r.answerText, 1200)}
+                  </Text>
+                )}
+              </View>
+            ))}
+          </View>
+        )}
 
         {/* Session error (agent run failed) — session.error SSE event sets
             this while the user is viewing the session. Dismissible; also
             cleared by the next send. */}
         {error && (
           <View style={[s.banner, s.bannerError]}>
-            <Text style={s.bannerText}>{error}</Text>
+            {/* Bounded split rendering (issue #335): the session error
+                string is server-controlled and unbounded; chunks keep each
+                measure bounded. Copy still copies the full raw error. */}
+            {chunkText(error).map((chunk, index) => (
+              <Text key={index} style={s.bannerText}>
+                {chunk}
+              </Text>
+            ))}
             <View style={s.bannerErrorRow}>
               <Text style={[s.bannerText, s.bannerErrorNext]}>{t("session.banners.errorNextAction")}</Text>
               <View style={s.bannerErrorActions}>
@@ -963,7 +2412,7 @@ export default function SessionScreen() {
               <Text style={s.bannerText}>{t("session.banners.reconnecting", { attempt: reconnectAttempts })}</Text>
               {lastDisconnectReason && (
                 <Text style={[s.bannerText, s.bannerSubText]} numberOfLines={2}>
-                  {t("session.banners.lastError", { error: lastDisconnectReason })}
+                  {t("session.banners.lastError", { error: boundForDisplay(lastDisconnectReason, 1000) })}
                 </Text>
               )}
             </View>
@@ -1010,70 +2459,127 @@ export default function SessionScreen() {
             and never blocks the transcript. */}
         {id ? <SubagentSection parentId={id} isDark={isDark} /> : null}
 
-        {isLoading ? (
-          <View style={s.loading}>
-            <ActivityIndicator size="large" color={isDark ? "#ffffff" : "#0a0a0a"} />
-          </View>
-        ) : (
-          <View style={s.listWrap}>
-            <FlatList
-              ref={flatListRef}
-              data={messageData}
-              inverted
-              CellRendererComponent={MessageCell}
-              onLayout={(event) => {
-                nav.observe(nav.offset, event.nativeEvent.layout.height)
-              }}
-              onScrollBeginDrag={() => {
-                // The user took over: drop any pending seek/advance and
-                // re-anchor from the viewport from here on.
-                pendingNavLoad.current = false
-                nav.manual()
-                if (navRetry.current) clearTimeout(navRetry.current)
-              }}
-              onScrollToIndexFailed={({ index, averageItemLength }) => {
-                // Estimated jump toward the target so its rows mount; the
-                // seek retry loop (seekMessage) settles on the real frame
-                // once the target renders.
-                flatListRef.current?.scrollToOffset({ offset: averageItemLength * index, animated: false })
-              }}
-              keyExtractor={(item) => item.message.id}
-              renderItem={({ item }) => (
-                <MessageBubble
-                  message={item.message}
-                  parts={item.parts}
-                  isDark={isDark}
-                  onSelectText={openSelectTextSheet}
-                  onEdit={startEditFlow}
-                />
-              )}
-              contentContainerStyle={s.messageList}
-              onScroll={handleScroll}
-              scrollEventThrottle={100}
-              onEndReached={handleLoadMore}
-              onEndReachedThreshold={0.5}
-              // Prevent jump when older messages are prepended
-              maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-              ListFooterComponent={
-                loadingMore ? (
-                  <View style={s.loadingMore}>
-                    <ActivityIndicator size="small" color={isDark ? "#888888" : "#666666"} />
-                    <Text style={[s.loadingMoreText, isDark && s.metaDark]}>{t("session.loadingOlder")}</Text>
-                  </View>
-                ) : null
-              }
-            />
-            {/* Empty state rendered OUTSIDE the inverted list to avoid the
-                inverted transform mirroring its text/icon (see #ui-mirror). */}
-            {messageData.length === 0 && (
-              <View style={s.emptyOverlay} pointerEvents="none">
-                <Ionicons name="chatbubble-outline" size={48} color={isDark ? "#444444" : "#cccccc"} />
-                <Text style={[s.emptyText, isDark && s.metaDark]}>{t("session.empty.title")}</Text>
-                <Text style={[s.emptyHint, isDark && s.metaDark]}>{t("session.empty.hint")}</Text>
-              </View>
-            )}
+        {/* One-time chat display hint (issue #320, S13): upgrading installs
+            keep Full; this banner surfaces the new modes once, on the first
+            session-screen open. Any action persists chatDisplayHintSeen, so
+            it never shows again. Fresh installs start on Compact and never
+            see it (their hint flag is already seen). */}
+        {settingsLoaded && !chatDisplayHintSeen && (
+          <View style={[s.banner, s.bannerHint]} testID="chat-display-hint">
+            <View style={s.bannerHintRow}>
+              <Text style={[s.bannerText, s.bannerHintText]}>{t("session.displayHint.message")}</Text>
+              <TouchableOpacity
+                onPress={() => void dismissChatDisplayHint()}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={t("common.close")}
+                testID="chat-display-hint-dismiss"
+              >
+                <Ionicons name="close" size={18} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+            <View style={s.bannerHintActions}>
+              <TouchableOpacity
+                style={s.bannerHintPrimary}
+                onPress={() => {
+                  // Sequential persists: the hint dismissal writes after the
+                  // mode write settles, so the two SecureStore writes never
+                  // race. finally keeps the dismissal unconditional.
+                  void setChatDisplayMode("compact").finally(() => void dismissChatDisplayHint())
+                }}
+                accessibilityRole="button"
+                testID="chat-display-hint-try-compact"
+              >
+                <Text style={s.bannerHintPrimaryText}>{t("session.displayHint.tryCompact")}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={s.bannerHintSecondary}
+                onPress={() => void dismissChatDisplayHint()}
+                accessibilityRole="button"
+                testID="chat-display-hint-keep-full"
+              >
+                <Text style={s.bannerHintSecondaryText}>{t("session.displayHint.keepFull")}</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         )}
+
+        {/* The transcript list stays mounted across isLoading toggles
+            (#357): swapping spinner<->list unmounted and remounted the
+            whole inverted list on every cold session select (and SSE
+            flips isLoading back), churning a full mount batch inside
+            the push-transition window — the entry window every
+            OPENCODE-MOBILE-7 event fired in. The spinner is an opaque
+            overlay instead, so the previous session's rows are never
+            visible behind it while the next session loads. isLoading
+            also covers the route/store mismatch above (empty data), so
+            an unfocused stacked screen shows the overlay, not churn. */}
+        <View style={s.listWrap}>
+          <FlatList
+            ref={flatListRef}
+            data={displayData}
+            inverted
+            // No Android clipping detach/reattach on the transcript
+            // (#357): removeClippedSubviews defaults to true on
+            // Android, and its allChildren/removeViewInLayout state
+            // machine over height-churning inverted cells can leave a
+            // child with mParent set but absent from its old parent's
+            // array — the state that defeats RN's addViewAt guard and
+            // throws child-already-has-parent (OPENCODE-MOBILE-7).
+            // Mount cost stays bounded by windowSize/maxToRenderPerBatch
+            // below; clipping only detached already-mounted cells.
+            // Invariants: docs/transcript-list.md.
+            removeClippedSubviews={false}
+            CellRendererComponent={MessageCell}
+            getItemLayout={getItemLayout}
+            onLayout={handleListLayout}
+            onContentSizeChange={handleContentSizeChange}
+      onViewableItemsChanged={onViewableItemsChangedRef.current}
+      viewabilityConfig={viewabilityConfigRef.current}
+            onScrollBeginDrag={handleScrollBeginDrag}
+            onScrollToIndexFailed={handleScrollToIndexFailed}
+            keyExtractor={messageKeyExtractor}
+            renderItem={renderMessage}
+            contentContainerStyle={s.messageList}
+            onScroll={handleScroll}
+            scrollEventThrottle={100}
+            // Bounded mount batch (issue #345): RN's default mounts 10
+            // rows per batch; with per-row views bounded (text-bounds),
+            // 5 rows keeps the worst-case mount/detach batch near
+            // 5 × MAX_INITIAL_VIEWS instead of twice that. Composed
+            // with the #331 mounted-window bound below (windowSize 7):
+            // the tighter batch (5) replaces #331's 10.
+            maxToRenderPerBatch={5}
+            onEndReached={handleLoadMore}
+            onEndReachedThreshold={0.5}
+            // Bounded mounted window (#331): the default 21-viewport
+            // window mounts ~200 bubbles; window updates on long
+            // transcripts then cost seconds on slow devices. Seven
+            // viewports keeps scroll smooth with a third of the
+            // mounted cells.
+            windowSize={7}
+            // No maintainVisibleContentPosition (#262 round 2): its
+            // pending-scroll freeze + native anchor shifts feed the
+            // window-update cascade. Insert-jump compensation is the
+            // anchor layout effect above.
+            ListFooterComponent={listFooter}
+          />
+          {/* Empty state rendered OUTSIDE the inverted list to avoid the
+              inverted transform mirroring its text/icon (see #ui-mirror).
+              Hidden while loading: the overlay below owns that state. */}
+          {!isLoading && displayData.length === 0 && (
+            <View style={s.emptyOverlay} pointerEvents="none">
+              <Ionicons name="chatbubble-outline" size={48} color={isDark ? "#444444" : "#cccccc"} />
+              <Text style={[s.emptyText, isDark && s.metaDark]}>{t("session.empty.title")}</Text>
+              <Text style={[s.emptyHint, isDark && s.metaDark]}>{t("session.empty.hint")}</Text>
+            </View>
+          )}
+          {isLoading && (
+            <View style={[s.loadingOverlay, isDark && s.loadingOverlayDark]}>
+              <ActivityIndicator size="large" color={isDark ? "#ffffff" : "#0a0a0a"} />
+            </View>
+          )}
+        </View>
 
         {/* Message navigation strip (#214) — one in-flow row below the
             list, above StatusIndicator. It can never cover message text:
@@ -1185,7 +2691,9 @@ export default function SessionScreen() {
             onLongPress={() => cycleAgent(-1)}
           >
             <View style={[s.agentDot, { backgroundColor: agentColor }]} />
-            <Text style={[s.agentLabel, isDark && s.textWhite]}>{agent || "build"}</Text>
+            <Text style={[s.agentLabel, isDark && s.textWhite]} numberOfLines={1}>
+              {boundForDisplay(agent || "build", 200)}
+            </Text>
             <Ionicons name="swap-horizontal-outline" size={12} color={isDark ? "#888888" : "#666666"} />
           </TouchableOpacity>
 
@@ -1196,7 +2704,7 @@ export default function SessionScreen() {
           >
             <Ionicons name="hardware-chip-outline" size={14} color={isDark ? "#888888" : "#666666"} />
             <Text style={[s.modelLabel, isDark && s.metaDark]} numberOfLines={1}>
-              {modelLabel}
+              {boundForDisplay(modelLabel, 200)}
             </Text>
           </TouchableOpacity>
 
@@ -1208,7 +2716,7 @@ export default function SessionScreen() {
             >
               <Ionicons name="flash-outline" size={14} color={variant ? "#8b5cf6" : isDark ? "#888888" : "#666666"} />
               <Text style={[s.variantLabel, isDark && s.metaDark, variant && s.variantLabelActive]} numberOfLines={1}>
-                {variant ? variant.charAt(0).toUpperCase() + variant.slice(1) : t("session.toolbar.auto")}
+                {variant ? boundForDisplay(variant.charAt(0).toUpperCase() + variant.slice(1), 200) : t("session.toolbar.auto")}
               </Text>
             </TouchableOpacity>
           )}
@@ -1247,7 +2755,9 @@ export default function SessionScreen() {
               editable={!speech.listening}
               multiline
               scrollEnabled
-              maxLength={10000}
+              // No maxLength: long prompts must not truncate (#234). The
+              // echoed message is byte-bounded by the store caps (#331);
+              // COMPOSER_MAX_LENGTH still bounds the revert-edit guard.
               testID="chat-message-input"
             />
             {/* Stop button: only when busy and no input */}
@@ -1302,7 +2812,15 @@ export default function SessionScreen() {
 const s = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#ffffff" },
   containerDark: { backgroundColor: "#0a0a0a" },
-  loading: { flex: 1, justifyContent: "center", alignItems: "center" },
+  // Opaque (matches container bg) so a cold load never shows the
+  // previous session's transcript behind the spinner (#357).
+  loadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "#ffffff",
+  },
+  loadingOverlayDark: { backgroundColor: "#0a0a0a" },
   listWrap: { flex: 1, position: "relative" },
 
   // Messages
@@ -1507,6 +3025,9 @@ const s = StyleSheet.create({
   dirTextDark: { color: "#888888" },
   costText: { fontSize: 13, color: "#0a0a0a", fontWeight: "600", fontVariant: ["tabular-nums"] },
   costTextDark: { color: "#e5e5e5" },
+  // Placeholder for an absent header slot (#325): keeps the headerRight
+  // child structure constant while reserving the slot's space.
+  headerSlotHidden: { opacity: 0 },
 
   // SSE reconnect/connected banner
   banner: {
@@ -1554,4 +3075,57 @@ const s = StyleSheet.create({
     justifyContent: "space-between",
   },
   bannerAction: { color: "#93c5fd", fontSize: 13, fontWeight: "700" },
+
+  // One-time chat display hint banner (issue #320, S13)
+  bannerHint: {
+    backgroundColor: "#4c1d95",
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+    paddingVertical: 10,
+  },
+  bannerHintRow: { flexDirection: "row", alignItems: "flex-start", gap: 12 },
+  bannerHintText: { flex: 1, lineHeight: 18 },
+  bannerHintActions: { flexDirection: "row", gap: 8 },
+  bannerHintPrimary: {
+    backgroundColor: "#ffffff",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  bannerHintPrimaryText: { color: "#4c1d95", fontSize: 13, fontWeight: "700" },
+  bannerHintSecondary: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#c4b5fd",
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  bannerHintSecondaryText: { color: "#ede9fe", fontSize: 13, fontWeight: "600" },
+
+  // Compare results bar (multi-model): docked under the transcript, above
+  // the composer; cards never intercept list scroll.
+  compareBar: {
+    maxHeight: 280,
+    borderTopWidth: 1,
+    borderTopColor: "#e5e5e5",
+    backgroundColor: "#ffffff",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  compareBarDark: { borderTopColor: "#2a2a2a", backgroundColor: "#0a0a0a" },
+  compareBarHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 },
+  compareBarTitle: { fontSize: 13, fontWeight: "700", color: "#111111" },
+  compareRunningRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
+  compareCard: {
+    borderRadius: 10,
+    backgroundColor: "#f5f5f5",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 6,
+  },
+  compareCardDark: { backgroundColor: "#1a1a1a" },
+  compareCardTitle: { fontSize: 12, fontWeight: "700", color: "#111111" },
+  compareMeta: { fontSize: 11, color: "#888888", marginTop: 2 },
+  compareAnswer: { fontSize: 13, color: "#222222", marginTop: 4 },
 })

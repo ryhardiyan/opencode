@@ -6,19 +6,19 @@ AntiFeatures:
 Categories:
   - Development
 License: MIT
-AuthorName: VIBE TECHNOLOGIES, LLC
-AuthorEmail: support@agentlabs.cc
-WebSite: https://agentlabs.cc/opencode
-SourceCode: https://github.com/dzianisv/opencode-mobile
-IssueTracker: https://github.com/dzianisv/opencode-mobile/issues
-Changelog: https://github.com/dzianisv/opencode-mobile/releases
+AuthorName: RyharDev
+AuthorEmail: ryhardev@gmail.com
+WebSite: https://github.com/ryhardiyan/opencode
+SourceCode: https://github.com/ryhardiyan/opencode
+IssueTracker: https://github.com/ryhardiyan/opencode/issues
+Changelog: https://github.com/ryhardiyan/opencode/releases
 
-AutoName: OpenCode
+AutoName: Recode
 
 RepoType: git
-Repo: https://github.com/dzianisv/opencode-mobile
+Repo: https://github.com/ryhardiyan/opencode
 Binaries: 
-  https://github.com/dzianisv/opencode-mobile/releases/download/v%v/app-release-fdroid.apk
+  https://github.com/ryhardiyan/opencode/releases/download/v%v/app-release-fdroid.apk
 
 Builds:
   - versionName: 0.4.24
@@ -36,6 +36,8 @@ Builds:
     prebuild:
       - cd ../..
       - sed -i '/apply from.*sentry.gradle/d' android/app/build.gradle
+      - sed -i '/sentry-android-gradle-plugin/d' android/build.gradle
+      - sed -i '/#330 sentry-gradle-plugin start/,/#330 sentry-gradle-plugin end/d' android/app/build.gradle
       - sed -i '/jvmToolchain\|JavaVersion/s/17/21/' node_modules/@react-native/gradle-plugin/*/build.gradle.kts
         node_modules/@react-native/gradle-plugin/react-native-gradle-plugin/src/main/kotlin/com/facebook/react/utils/JdkConfiguratorUtils.kt
         node_modules/expo-modules-core/android/ExpoModulesCorePlugin.gradle

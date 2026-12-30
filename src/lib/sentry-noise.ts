@@ -54,9 +54,11 @@ export type NoiseEventLike = {
 export const TRANSPORT_NOISE_PATTERNS: RegExp[] = [
   // captureDiagnostic() → new Error(`connect ${classification}`)
   // `auth-failed` = the server answered 401/403: wrong password, user config.
+  // `auth-required` = 401/403 with no credentials sent (empty password field):
+  // same family — user config, not a defect.
   // `health-failed` and `tls-error` are deliberately NOT here — a box that
   // answers but is unhealthy, or a broken cert, is actionable.
-  /^connect (?:timeout|server-unreachable|no-internet|malformed-url|auth-failed)$/i,
+  /^connect (?:timeout|server-unreachable|no-internet|malformed-url|auth-failed|auth-required)$/i,
   // RN fetch failures surfacing through the global handler / rejection hook.
   /network request failed/i,
   /request timed out after/i,
@@ -249,4 +251,14 @@ export class NoiseGate {
       this.lastSent.delete(oldest.value)
     }
   }
+}
+
+// Self-hosted GlitchTip hands out DSNs whose public key is a hyphenated UUID,
+// but the DSN parser in @sentry/core only accepts \w in the key — so
+// Sentry.init silently fails with "Invalid Sentry Dsn" and no crash reports
+// are sent. GlitchTip reads the key as a UUID either way, so strip hyphens
+// from the key part only (before "@"); sentry.io DSNs are left untouched.
+export function normalizeDsn(dsn: string | undefined): string | undefined {
+  if (!dsn) return dsn
+  return dsn.replace(/^(\w+:\/\/)([^@/]+)@/, (_m, scheme: string, key: string) => `${scheme}${key.replace(/-/g, "")}@`)
 }
