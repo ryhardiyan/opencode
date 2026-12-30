@@ -1,5 +1,0 @@
-v0.4.37
-
-- Basis hulu dzianisv/opencode-mobile 0.4.37
-- Identitas baru: Recode, paket ryhar.dev.opencode
-- Nama pengembang RyharDev di layar Tentang

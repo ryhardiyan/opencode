@@ -22,9 +22,6 @@
       "ios": {
         "distribution": "store",
         "autoIncrement": "buildNumber"
-      },
-      "android": {
-        "buildType": "app-bundle"
       }
     }
   },

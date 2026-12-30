@@ -1,10 +1,10 @@
 {
   "expo": {
-    "name": "Recode",
-    "slug": "recode-mobile",
+    "name": "Opencode Mod",
+    "slug": "opencode-mod",
     "version": "0.4.37",
     "orientation": "default",
-    "scheme": "recode",
+    "scheme": "opencode-mod",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "splash": {
@@ -20,12 +20,12 @@
         "aps-environment": "production"
       },
       "infoPlist": {
-        "NSFaceIDUsageDescription": "Use Face ID to unlock Recode and access your sessions securely.",
-        "NSSpeechRecognitionUsageDescription": "Recode uses speech recognition so you can dictate prompts to your AI coding agent hands-free.",
-        "NSMicrophoneUsageDescription": "Recode uses the microphone to capture your voice when using speech-to-text input.",
-        "NSPhotoLibraryUsageDescription": "Recode can attach images from your photo library to messages to your AI coding agent.",
-        "NSCameraUsageDescription": "Recode can capture images with your camera and attach them to messages to your AI coding agent.",
-        "NSLocalNetworkUsageDescription": "Recode uses your local network to connect to self-hosted Recode servers running on your LAN.",
+        "NSFaceIDUsageDescription": "Use Face ID to unlock Opencode Mod and access your sessions securely.",
+        "NSSpeechRecognitionUsageDescription": "Opencode Mod uses speech recognition so you can dictate prompts to your AI coding agent hands-free.",
+        "NSMicrophoneUsageDescription": "Opencode Mod uses the microphone to capture your voice when using speech-to-text input.",
+        "NSPhotoLibraryUsageDescription": "Opencode Mod can attach images from your photo library to messages to your AI coding agent.",
+        "NSCameraUsageDescription": "Opencode Mod can capture images with your camera and attach them to messages to your AI coding agent.",
+        "NSLocalNetworkUsageDescription": "Opencode Mod uses your local network to connect to self-hosted opencode servers running on your LAN.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true,
           "NSAllowsArbitraryLoadsInWebContent": false
@@ -57,7 +57,7 @@
         "@sentry/react-native/expo",
         {
           "organization": "ryhardev",
-          "project": "recode-mobile"
+          "project": "opencode-mod"
         }
       ],
       [
@@ -71,16 +71,16 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Recode can attach images from your photo library to messages to your AI coding agent.",
-          "cameraPermission": "Recode can capture images with your camera and attach them to messages to your AI coding agent.",
-          "microphonePermission": "Recode uses the microphone to capture your voice when using speech-to-text input."
+          "photosPermission": "Opencode Mod can attach images from your photo library to messages to your AI coding agent.",
+          "cameraPermission": "Opencode Mod can capture images with your camera and attach them to messages to your AI coding agent.",
+          "microphonePermission": "Opencode Mod uses the microphone to capture your voice when using speech-to-text input."
         }
       ],
       [
         "expo-speech-recognition",
         {
-          "microphonePermission": "OpenCode uses the microphone to capture your voice when using speech-to-text input.",
-          "speechRecognitionPermission": "OpenCode uses speech recognition so you can dictate prompts to your AI coding agent hands-free."
+          "microphonePermission": "Opencode Mod uses the microphone to capture your voice when using speech-to-text input.",
+          "speechRecognitionPermission": "Opencode Mod uses speech recognition so you can dictate prompts to your AI coding agent hands-free."
         }
       ],
       "expo-localization"
