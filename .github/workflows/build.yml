@@ -171,6 +171,15 @@ jobs:
           fi
           echo "Lockstep OK: SENTRY_DIST=$SENTRY_DIST matches app.json $EXPECTED"
 
+      - name: Purge stale generated sources
+        # The Android build cache (restore-keys prefix fallback) can restore a
+        # generated autolinking tree from a previous package id. Gradle then
+        # reuses ReactNativeApplicationEntryPoint.java referencing the OLD
+        # package (ai.opencode.mobile.BuildConfig) and compileReleaseKotlin
+        # fails (Unresolved reference 'BuildConfig'/'R' — run 52661775377,
+        # build-fdroid job). Same step as publish-play-store.yml.
+        run: rm -rf android/app/build/generated android/build/generated android/app/build/intermediates
+
       - name: Expo prebuild
         run: npx expo prebuild --platform android --no-install
 
@@ -403,6 +412,12 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
             echo "Signing: debug keystore (non-release build)"
           fi
+
+      - name: Purge stale generated sources
+        # See the same step in the build job: the Gradle cache can restore a
+        # generated tree from the old package id, which breaks
+        # compileReleaseKotlin (Unresolved reference 'BuildConfig'/'R').
+        run: rm -rf android/app/build/generated android/build/generated android/app/build/intermediates
 
       - name: Build F-Droid-flavored APK
         # Gradle signs v1+v2-only via the committed android/app/build.gradle
